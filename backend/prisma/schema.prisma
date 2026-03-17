@@ -1,0 +1,418 @@
+// This is your Prisma schema file.
+// Learn more: https://pris.ly/d/prisma-schema
+//
+// VN-Household-Accounting-Lite (HKD)
+// Compliant with Circular 88/2021/TT-BTC
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum AccountType {
+  ASSET     // Tài sản
+  LIABILITY // Nợ phải trả
+  EQUITY    // Vốn chủ sở hữu
+  REVENUE   // Doanh thu
+  EXPENSE   // Chi phí
+}
+
+enum TransactionType {
+  REVENUE   // Thu
+  EXPENSE   // Chi
+  TRANSFER  // Chuyển khoản nội bộ
+}
+
+enum PaymentMethod {
+  CASH          // Tiền mặt
+  BANK_TRANSFER // Chuyển khoản
+  OTHER
+}
+
+enum InventoryMovementType {
+  PURCHASE   // Mua vào
+  SALE       // Bán ra
+  ADJUSTMENT // Điều chỉnh tồn kho
+  RETURN_IN  // Hàng trả lại (nhập)
+  RETURN_OUT // Hàng trả lại (xuất)
+}
+
+enum TaxPeriodType {
+  MONTHLY
+  QUARTERLY
+  ANNUAL
+}
+
+enum TaxPeriodStatus {
+  OPEN   // Đang trong kỳ
+  FILED  // Đã kê khai
+  CLOSED // Đã đóng kỳ
+}
+
+enum VatMethod {
+  DIRECT    // Phương pháp trực tiếp trên doanh thu
+  DEDUCTION // Phương pháp khấu trừ
+}
+
+// ---------------------------------------------------------------------------
+// Business Profile — one row per household business (HKD)
+// ---------------------------------------------------------------------------
+
+model BusinessProfile {
+  id            String   @id @default(cuid())
+  taxCode       String   @unique // Mã số thuế (10 digits)
+  businessName  String   // Tên hộ kinh doanh
+  ownerName     String   // Tên chủ hộ
+  address       String   // Địa chỉ kinh doanh
+  phone         String
+  email         String?
+  businessType  String   // Loại ngành nghề (e.g., "Thương mại", "Dịch vụ")
+  vatMethod     VatMethod @default(DIRECT)
+  defaultVatRate Decimal  @default(10) @db.Decimal(5, 2) // % VAT mặc định
+  establishedAt DateTime @default(now())
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  accounts          Account[]
+  transactions      Transaction[]
+  inventoryItems    InventoryItem[]
+  taxPeriods        TaxPeriod[]
+  transactionCategories TransactionCategory[]
+  vatInvoices       VatInvoice[]
+  users             User[]
+  activityLogs      ActivityLog[]
+
+  @@map("business_profiles")
+}
+
+// ---------------------------------------------------------------------------
+// Chart of Accounts (Sổ tài khoản)
+// Based on simplified chart for HKD per Circular 88/2021/TT-BTC
+// ---------------------------------------------------------------------------
+
+model Account {
+  id                String      @id @default(cuid())
+  businessProfileId String
+  code              String      // Mã tài khoản (e.g., "111", "131", "511")
+  name              String      // Tên tài khoản
+  type              AccountType
+  parentId          String?     // Hierarchical accounts (parent code)
+  balance           Decimal     @default(0) @db.Decimal(18, 2)
+  isActive          Boolean     @default(true)
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  parent          Account?        @relation("AccountHierarchy", fields: [parentId], references: [id])
+  children        Account[]       @relation("AccountHierarchy")
+  debitTransactions  Transaction[] @relation("DebitAccount")
+  creditTransactions Transaction[] @relation("CreditAccount")
+
+  @@unique([businessProfileId, code])
+  @@index([businessProfileId])
+  @@map("accounts")
+}
+
+// ---------------------------------------------------------------------------
+// Transaction Categories (Danh mục thu/chi)
+// ---------------------------------------------------------------------------
+
+model TransactionCategory {
+  id                String          @id @default(cuid())
+  businessProfileId String
+  name              String
+  type              TransactionType
+  description       String?
+  isActive          Boolean         @default(true)
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  transactions    Transaction[]
+
+  @@index([businessProfileId, type])
+  @@map("transaction_categories")
+}
+
+// ---------------------------------------------------------------------------
+// Transactions (Phiếu thu / Phiếu chi / Bút toán)
+// Core ledger entries — each row is one financial event
+// ---------------------------------------------------------------------------
+
+model Transaction {
+  id                String          @id @default(cuid())
+  businessProfileId String
+  type              TransactionType
+  categoryId        String
+  debitAccountId    String          // Tài khoản nợ (Dr)
+  creditAccountId   String          // Tài khoản có (Cr)
+  amount            Decimal         @db.Decimal(18, 2) // Pre-tax amount
+  vatRate           Decimal         @default(0) @db.Decimal(5, 2)
+  vatAmount         Decimal         @default(0) @db.Decimal(18, 2)
+  totalAmount       Decimal         @db.Decimal(18, 2) // amount + vatAmount
+  date              DateTime        // Ngày phát sinh
+  description       String          // Nội dung
+  reference         String?         // Số hóa đơn / chứng từ
+  paymentMethod     PaymentMethod   @default(CASH)
+  taxPeriodId       String?         // Link to tax period
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  businessProfile     BusinessProfile     @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  category            TransactionCategory @relation(fields: [categoryId], references: [id])
+  debitAccount        Account             @relation("DebitAccount", fields: [debitAccountId], references: [id])
+  creditAccount       Account             @relation("CreditAccount", fields: [creditAccountId], references: [id])
+  taxPeriod           TaxPeriod?          @relation(fields: [taxPeriodId], references: [id])
+  inventoryMovements  InventoryMovement[]
+
+  @@index([businessProfileId, date])
+  @@index([businessProfileId, type])
+  @@index([taxPeriodId])
+  @@map("transactions")
+}
+
+// ---------------------------------------------------------------------------
+// Inventory Items (Hàng hóa / Vật tư)
+// ---------------------------------------------------------------------------
+
+model InventoryItem {
+  id                String   @id @default(cuid())
+  businessProfileId String
+  code              String   // Mã hàng hóa
+  name              String   // Tên hàng hóa
+  unit              String   // Đơn vị tính (cái, kg, lít, ...)
+  costPrice         Decimal  @db.Decimal(18, 2) // Giá vốn
+  sellingPrice      Decimal  @db.Decimal(18, 2) // Giá bán
+  currentStock      Decimal  @default(0) @db.Decimal(18, 3) // Tồn kho hiện tại
+  minimumStock      Decimal? @db.Decimal(18, 3) // Mức tồn kho tối thiểu
+  vatRate           Decimal? @db.Decimal(5, 2)  // VAT riêng cho mặt hàng này
+  description       String?
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  businessProfile BusinessProfile    @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  movements       InventoryMovement[]
+
+  @@unique([businessProfileId, code])
+  @@index([businessProfileId])
+  @@map("inventory_items")
+}
+
+// ---------------------------------------------------------------------------
+// Inventory Movements (Nhập / Xuất kho)
+// ---------------------------------------------------------------------------
+
+model InventoryMovement {
+  id              String                @id @default(cuid())
+  inventoryItemId String
+  transactionId   String?               // Optional link to financial transaction
+  type            InventoryMovementType
+  quantity        Decimal               @db.Decimal(18, 3) // Can be negative for adjustments
+  unitCost        Decimal               @db.Decimal(18, 2)
+  totalCost       Decimal               @db.Decimal(18, 2)
+  stockBefore     Decimal               @db.Decimal(18, 3) // Tồn kho trước khi phát sinh
+  stockAfter      Decimal               @db.Decimal(18, 3) // Tồn kho sau khi phát sinh
+  reference       String?               // Số phiếu nhập/xuất kho
+  date            DateTime
+  notes           String?
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  inventoryItem InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  transaction   Transaction?  @relation(fields: [transactionId], references: [id])
+
+  @@index([inventoryItemId, date])
+  @@map("inventory_movements")
+}
+
+// ---------------------------------------------------------------------------
+// Tax Periods (Kỳ tính thuế)
+// ---------------------------------------------------------------------------
+
+model TaxPeriod {
+  id                String          @id @default(cuid())
+  businessProfileId String
+  type              TaxPeriodType
+  year              Int
+  quarter           Int?            // 1-4 (for quarterly periods), null otherwise
+  month             Int?            // 1-12 (for monthly periods), null otherwise
+  startDate         DateTime
+  endDate           DateTime
+  status            TaxPeriodStatus @default(OPEN)
+  totalRevenue      Decimal         @default(0) @db.Decimal(18, 2)
+  totalExpense      Decimal         @default(0) @db.Decimal(18, 2)
+  netIncome         Decimal         @default(0) @db.Decimal(18, 2) // totalRevenue - totalExpense
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  transactions    Transaction[]
+  vatRecord       VatRecord?
+  pitRecord       PitRecord?
+  vatInvoices     VatInvoice[]
+
+  @@unique([businessProfileId, type, year, quarter, month])
+  @@index([businessProfileId, year])
+  @@map("tax_periods")
+}
+
+// ---------------------------------------------------------------------------
+// VAT Records (Tờ khai thuế GTGT)
+// Supports both direct (trực tiếp) and deduction (khấu trừ) methods
+// per Circular 88/2021/TT-BTC
+// ---------------------------------------------------------------------------
+
+model VatRecord {
+  id                String    @id @default(cuid())
+  taxPeriodId       String    @unique
+  businessProfileId String
+  method            VatMethod
+  totalRevenue      Decimal   @db.Decimal(18, 2) // Tổng doanh thu
+  taxableRevenue    Decimal   @db.Decimal(18, 2) // Doanh thu chịu thuế GTGT
+  vatRate           Decimal   @db.Decimal(5, 2)  // Thuế suất GTGT (%)
+  vatAmount         Decimal   @db.Decimal(18, 2) // Số thuế GTGT phải nộp
+  // For DEDUCTION method: input VAT that can be offset
+  inputVatAmount    Decimal   @default(0) @db.Decimal(18, 2)
+  payableVatAmount  Decimal   @db.Decimal(18, 2) // vatAmount - inputVatAmount (≥ 0)
+  dueDate           DateTime
+  filedAt           DateTime?
+  notes             String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  taxPeriod TaxPeriod @relation(fields: [taxPeriodId], references: [id], onDelete: Cascade)
+
+  @@index([businessProfileId])
+  @@map("vat_records")
+}
+
+// ---------------------------------------------------------------------------
+// PIT Records (Tờ khai thuế TNCN)
+// Household businesses pay PIT on business income
+// Expense deduction ratio varies by business type per regulations
+// ---------------------------------------------------------------------------
+
+model PitRecord {
+  id                       String    @id @default(cuid())
+  taxPeriodId              String    @unique
+  businessProfileId        String
+  grossRevenue             Decimal   @db.Decimal(18, 2) // Doanh thu
+  expenseDeductionRate     Decimal   @db.Decimal(5, 2)  // Tỷ lệ chi phí được trừ (%)
+  deductibleExpenses       Decimal   @db.Decimal(18, 2) // grossRevenue * expenseDeductionRate / 100
+  taxableIncome            Decimal   @db.Decimal(18, 2) // grossRevenue - deductibleExpenses
+  pitRate                  Decimal   @db.Decimal(5, 2)  // Thuế suất TNCN (%)
+  pitAmount                Decimal   @db.Decimal(18, 2) // taxableIncome * pitRate / 100
+  dueDate                  DateTime
+  filedAt                  DateTime?
+  notes                    String?
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
+
+  taxPeriod TaxPeriod @relation(fields: [taxPeriodId], references: [id], onDelete: Cascade)
+
+  @@index([businessProfileId])
+  @@map("pit_records")
+}
+
+// ---------------------------------------------------------------------------
+// VAT Invoices (Hóa đơn GTGT đầu vào / đầu ra)
+// Tracks incoming (purchase) and outgoing (sale) VAT invoices for
+// input tax credit tracking per Circular 88/2021/TT-BTC
+// ---------------------------------------------------------------------------
+
+enum VatInvoiceType {
+  INCOMING  // Đầu vào — purchase invoices (input VAT credit)
+  OUTGOING  // Đầu ra — sale invoices (output VAT collected)
+}
+
+enum UserRole {
+  OWNER // Chủ hộ — full access
+  STAFF // Nhân viên — transaction entry only
+}
+
+model VatInvoice {
+  id                String         @id @default(cuid())
+  businessProfileId String
+  taxPeriodId       String?        // Optional link to a tax period
+  type              VatInvoiceType
+  invoiceNumber     String         // Số hóa đơn
+  sellerMst         String?        // Mã số thuế người bán (for INCOMING)
+  buyerMst          String?        // Mã số thuế người mua (for OUTGOING)
+  sellerName        String?        // Tên người bán / công ty
+  buyerName         String?        // Tên người mua / công ty
+  date              DateTime       // Ngày hóa đơn
+  amount            Decimal        @db.Decimal(18, 2) // Thành tiền (pre-VAT)
+  vatRate           Decimal        @db.Decimal(5, 2)  // Thuế suất GTGT (0, 5, 10)
+  vatAmount         Decimal        @db.Decimal(18, 2) // Tiền thuế GTGT
+  totalAmount       Decimal        @db.Decimal(18, 2) // Tổng tiền thanh toán
+  description       String?        // Mô tả hàng hóa/dịch vụ
+  notes             String?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  taxPeriod       TaxPeriod?      @relation(fields: [taxPeriodId], references: [id])
+
+  @@index([businessProfileId, date])
+  @@index([businessProfileId, type])
+  @@index([taxPeriodId])
+  @@map("vat_invoices")
+}
+
+// ---------------------------------------------------------------------------
+// Users (Tài khoản người dùng)
+// Business owner (OWNER) and staff (STAFF) accounts.
+// Max 10 staff per business per Lite tier.
+// ---------------------------------------------------------------------------
+
+model User {
+  id                String    @id @default(cuid())
+  businessProfileId String
+  username          String    // Unique within a business
+  passwordHash      String
+  role              UserRole  @default(STAFF)
+  isActive          Boolean   @default(true)
+  lastActivityAt    DateTime? // Updated on each authenticated request
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  activityLogs    ActivityLog[]
+
+  @@unique([businessProfileId, username])
+  @@index([businessProfileId])
+  @@map("users")
+}
+
+// ---------------------------------------------------------------------------
+// Activity Logs (Nhật ký hoạt động)
+// Audit trail for transaction create/update/delete operations.
+// Retained for 12 months.
+// ---------------------------------------------------------------------------
+
+model ActivityLog {
+  id                String   @id @default(cuid())
+  businessProfileId String
+  userId            String?  // null if action was performed without a user context
+  action            String   // "CREATE" | "UPDATE" | "DELETE"
+  entityType        String   // "TRANSACTION" | "VAT_INVOICE" | "USER" | etc.
+  entityId          String   // ID of the affected entity
+  details           Json?    // Snapshot or diff of the change
+  createdAt         DateTime @default(now())
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  user            User?           @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([businessProfileId, createdAt])
+  @@index([userId])
+  @@map("activity_logs")
+}
