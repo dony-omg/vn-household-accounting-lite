@@ -134,3 +134,85 @@ export interface CategoryConfig {
   revenueCategories: string[];
   expenseCategories: string[];
 }
+
+// ─── E-Invoice types ───────────────────────────────────────────────────────────
+
+export type EInvoiceStatus = 'draft' | 'sent' | 'confirmed' | 'cancelled';
+export type CertificateType = 'usb_token' | 'soft_cert';
+export type VatRate = 0 | 5 | 8 | 10;
+
+export const E_INVOICE_STATUS_LABELS: Record<EInvoiceStatus, string> = {
+  draft: 'Nháp',
+  sent: 'Đã gửi',
+  confirmed: 'Đã xác nhận',
+  cancelled: 'Đã hủy',
+};
+
+export const E_INVOICE_STATUS_COLORS: Record<EInvoiceStatus, string> = {
+  draft: 'default',
+  sent: 'blue',
+  confirmed: 'green',
+  cancelled: 'red',
+};
+
+export const VAT_RATE_OPTIONS: { label: string; value: VatRate }[] = [
+  { label: '0%', value: 0 },
+  { label: '5%', value: 5 },
+  { label: '8%', value: 8 },
+  { label: '10%', value: 10 },
+];
+
+export const INVOICE_SERIES_OPTIONS = [
+  '1C25TAA',
+  '1C25TAB',
+  '2C25TAA',
+  'C25TAA',
+];
+
+export interface InvoiceLineItem {
+  id: string;
+  description: string;  // Tên hàng hóa/dịch vụ
+  unit: string;         // Đơn vị tính
+  quantity: number;
+  unitPrice: number;    // VND
+  vatRate: VatRate;
+}
+
+export interface EInvoiceBuyer {
+  name: string;
+  taxCode?: string;
+  address?: string;
+  email?: string;
+  phone?: string;
+}
+
+export interface DigitalCertificate {
+  id: string;
+  type: CertificateType;
+  name: string;
+  issuedTo: string;
+  expiresAt: string; // ISO date
+  createdAt: string;
+}
+
+export interface EInvoice {
+  id: string;
+  invoiceNumber: string;
+  series: string;
+  issueDate: string;
+  buyer: EInvoiceBuyer;
+  lineItems: InvoiceLineItem[];
+  notes?: string;
+  certificateId?: string;
+  status: EInvoiceStatus;
+  gdtSubmissionCode?: string;
+  gdtSubmissionAt?: string;
+  cancelReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type EInvoiceFormData = Omit<
+  EInvoice,
+  'id' | 'invoiceNumber' | 'status' | 'gdtSubmissionCode' | 'gdtSubmissionAt' | 'cancelReason' | 'createdAt' | 'updatedAt'
+>;

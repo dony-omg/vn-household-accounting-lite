@@ -5,22 +5,22 @@ import { HomePage } from '../pages/HomePage'
 import { Layout } from '../components/Layout'
 
 describe('HomePage', () => {
-  it('renders welcome heading', () => {
+  it('renders KPI cards', () => {
     render(
       <MemoryRouter>
         <HomePage />
       </MemoryRouter>
     )
-    expect(screen.getByRole('heading', { name: /welcome to vn household accounting lite/i })).toBeInTheDocument()
+    expect(screen.getByText(/Doanh thu tháng này/i)).toBeInTheDocument()
   })
 
-  it('renders description text', () => {
+  it('renders recent transactions section', () => {
     render(
       <MemoryRouter>
         <HomePage />
       </MemoryRouter>
     )
-    expect(screen.getByText(/circular 88\/2021\/tt-btc/i)).toBeInTheDocument()
+    expect(screen.getByText(/Giao dịch gần đây/i)).toBeInTheDocument()
   })
 })
 
@@ -40,7 +40,7 @@ describe('Layout', () => {
         <Layout />
       </MemoryRouter>
     )
-    expect(screen.getByRole('link', { name: 'Home' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /VN Accounting/i })).toBeInTheDocument()
   })
 
   it('renders footer with current year', () => {

@@ -392,3 +392,59 @@ describe('GET /businesses/:businessId/inventory/valuation', () => {
     expect(res.body.data.summary.totalItems).toBe(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// getCogsSummary
+// ---------------------------------------------------------------------------
+describe('GET /businesses/:businessId/inventory/cogs', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('returns COGS summary with purchases and sales', async () => {
+    const purchaseMovement = {
+      ...mockMovement,
+      type: 'PURCHASE',
+      totalCost: 2500000,
+      inventoryItem: { name: 'Widget A', code: 'SKU-001', unit: 'cái' },
+    };
+    const saleMovement = {
+      ...mockMovement,
+      id: 'mov-2',
+      type: 'SALE',
+      totalCost: 3500000,
+      quantity: -20,
+      inventoryItem: { name: 'Widget A', code: 'SKU-001', unit: 'cái' },
+    };
+    prismaMock.inventoryMovement.findMany.mockResolvedValue([purchaseMovement, saleMovement]);
+
+    const res = await request(app).get(`${BASE}/cogs`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.totalPurchaseCost).toBe(2500000);
+    expect(res.body.data.totalSalesCost).toBe(3500000);
+    expect(res.body.data.grossProfit).toBe(1000000); // 3,500,000 - 2,500,000
+    expect(res.body.data.purchaseCount).toBe(1);
+    expect(res.body.data.saleCount).toBe(1);
+  });
+
+  it('returns zero values when no movements', async () => {
+    prismaMock.inventoryMovement.findMany.mockResolvedValue([]);
+
+    const res = await request(app).get(`${BASE}/cogs`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.totalPurchaseCost).toBe(0);
+    expect(res.body.data.totalSalesCost).toBe(0);
+    expect(res.body.data.purchaseCount).toBe(0);
+    expect(res.body.data.saleCount).toBe(0);
+  });
+
+  it('accepts dateFrom and dateTo filter params', async () => {
+    prismaMock.inventoryMovement.findMany.mockResolvedValue([]);
+
+    const res = await request(app).get(`${BASE}/cogs?dateFrom=2026-03-01&dateTo=2026-03-31`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.dateFrom).toBe('2026-03-01');
+    expect(res.body.data.dateTo).toBe('2026-03-31');
+  });
+});

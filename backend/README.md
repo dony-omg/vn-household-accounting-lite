@@ -71,11 +71,108 @@ prisma/
 
 ---
 
-## Key endpoints
+## Docker / local deployment
 
-| Method | Path         | Description           |
-| ------ | ------------ | --------------------- |
-| GET    | /api/health  | Health & DB liveness  |
+```bash
+# Start PostgreSQL + API (production build)
+docker-compose up --build
+
+# API available at http://localhost:3000
+# DB available at localhost:5432
+```
+
+---
+
+## API specification (REST)
+
+Base path: `/api`
+
+### Health
+
+| Method | Path         | Description          |
+| ------ | ------------ | -------------------- |
+| GET    | /health      | Health & DB liveness |
+
+### Business Profiles (`/businesses`)
+
+| Method | Path                    | Description                    |
+| ------ | ----------------------- | ------------------------------ |
+| GET    | /businesses             | List all business profiles     |
+| POST   | /businesses             | Create a business profile      |
+| GET    | /businesses/:id         | Get a business profile         |
+| PATCH  | /businesses/:id         | Update a business profile      |
+
+### Transactions (`/businesses/:id/transactions`)
+
+| Method | Path          | Description              |
+| ------ | ------------- | ------------------------ |
+| GET    | /             | List transactions        |
+| POST   | /             | Create a transaction     |
+| GET    | /:txId        | Get a transaction        |
+| PATCH  | /:txId        | Update a transaction     |
+| DELETE | /:txId        | Delete a transaction     |
+
+### Transaction Categories (`/businesses/:id/categories`)
+
+| Method | Path   | Description          |
+| ------ | ------ | -------------------- |
+| GET    | /      | List categories      |
+| POST   | /      | Create a category    |
+| GET    | /:catId| Get a category       |
+| PATCH  | /:catId| Update a category    |
+| DELETE | /:catId| Delete a category    |
+
+### Tax Periods (`/businesses/:id/tax-periods`)
+
+| Method | Path      | Description               |
+| ------ | --------- | ------------------------- |
+| GET    | /         | List tax periods          |
+| POST   | /         | Create a tax period       |
+| GET    | /:periodId| Get a tax period          |
+| PATCH  | /:periodId| Update / file a tax period|
+| DELETE | /:periodId| Delete a tax period       |
+
+### Inventory (`/businesses/:id/inventory`)
+
+| Method | Path     | Description                  |
+| ------ | -------- | ---------------------------- |
+| GET    | /        | List inventory items         |
+| POST   | /        | Create an inventory item     |
+| GET    | /:itemId | Get an inventory item        |
+| PATCH  | /:itemId | Update an inventory item     |
+| DELETE | /:itemId | Delete an inventory item     |
+| POST   | /:itemId/movements | Record stock movement |
+| GET    | /:itemId/movements | List stock movements |
+
+### VAT Invoices (`/businesses/:id/vat-invoices`)
+
+| Method | Path       | Description              |
+| ------ | ---------- | ------------------------ |
+| GET    | /          | List VAT invoices        |
+| POST   | /          | Create a VAT invoice     |
+| GET    | /:invoiceId| Get a VAT invoice        |
+| PATCH  | /:invoiceId| Update a VAT invoice     |
+| DELETE | /:invoiceId| Delete a VAT invoice     |
+
+### Users (`/businesses/:id/users`)
+
+| Method | Path    | Description         |
+| ------ | ------- | ------------------- |
+| GET    | /       | List users          |
+| POST   | /       | Create a user       |
+| GET    | /:userId| Get a user          |
+| PATCH  | /:userId| Update a user       |
+| DELETE | /:userId| Deactivate a user   |
+
+### E-Invoices (`/invoices`)
+
+| Method | Path          | Description                    |
+| ------ | ------------- | ------------------------------ |
+| POST   | /             | Create & submit e-invoice      |
+| GET    | /             | List e-invoices (paginated)    |
+| GET    | /:id          | Get e-invoice + audit log      |
+| POST   | /:id/status   | Sync status from GDT/provider  |
+| DELETE | /:id          | Cancel an e-invoice            |
 
 ---
 

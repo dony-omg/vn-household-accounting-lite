@@ -87,8 +87,14 @@ model BusinessProfile {
   taxPeriods        TaxPeriod[]
   transactionCategories TransactionCategory[]
   vatInvoices       VatInvoice[]
+  eInvoices         EInvoice[]
   users             User[]
   activityLogs      ActivityLog[]
+  customers         Customer[]
+  suppliers         Supplier[]
+  employees         Employee[]
+  locations         Location[]
+  documents         Document[]
 
   @@map("business_profiles")
 }
@@ -163,6 +169,11 @@ model Transaction {
   reference         String?         // Số hóa đơn / chứng từ
   paymentMethod     PaymentMethod   @default(CASH)
   taxPeriodId       String?         // Link to tax period
+  customerId        String?         // Link to CRM customer (for REVENUE transactions)
+  supplierId        String?         // Link to CRM supplier (for EXPENSE transactions)
+  dueDate           DateTime?       // Payment due date (for AR/AP aging)
+  isPaid            Boolean         @default(true) // false = outstanding debt
+  locationId        String?         // Link to Location for multi-branch reporting
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
 
@@ -171,6 +182,9 @@ model Transaction {
   debitAccount        Account             @relation("DebitAccount", fields: [debitAccountId], references: [id])
   creditAccount       Account             @relation("CreditAccount", fields: [creditAccountId], references: [id])
   taxPeriod           TaxPeriod?          @relation(fields: [taxPeriodId], references: [id])
+  customer            Customer?           @relation("CustomerTransactions", fields: [customerId], references: [id])
+  supplier            Supplier?           @relation("SupplierTransactions", fields: [supplierId], references: [id])
+  location            Location?           @relation("LocationTransactions", fields: [locationId], references: [id])
   inventoryMovements  InventoryMovement[]
 
   @@index([businessProfileId, date])
@@ -196,11 +210,14 @@ model InventoryItem {
   vatRate           Decimal? @db.Decimal(5, 2)  // VAT riêng cho mặt hàng này
   description       String?
   isActive          Boolean  @default(true)
+  locationId        String?  // Default location for this item
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
   businessProfile BusinessProfile    @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   movements       InventoryMovement[]
+  location        Location?           @relation("LocationInventory", fields: [locationId], references: [id])
+  stockTransfers  StockTransfer[]
 
   @@unique([businessProfileId, code])
   @@index([businessProfileId])
@@ -259,6 +276,7 @@ model TaxPeriod {
   vatRecord       VatRecord?
   pitRecord       PitRecord?
   vatInvoices     VatInvoice[]
+  eInvoices       EInvoice[]
 
   @@unique([businessProfileId, type, year, quarter, month])
   @@index([businessProfileId, year])
@@ -394,6 +412,106 @@ model User {
 }
 
 // ---------------------------------------------------------------------------
+// E-Invoice (Hóa đơn điện tử) — Epic A
+// Represents e-invoices submitted to GDT portal via registered providers
+// (VNPT, Viettel-S, MISA AMIS). Compliant with Decree 123/2020/ND-CP.
+// ---------------------------------------------------------------------------
+
+enum EInvoiceStatus {
+  DRAFT      // Nháp — not yet submitted
+  SUBMITTED  // Đã gửi lên portal
+  ACCEPTED   // GDT đã tiếp nhận
+  REJECTED   // GDT từ chối
+  CANCELLED  // Đã hủy
+}
+
+enum EInvoiceProvider {
+  VNPT      // VNPT E-Invoice
+  VIETTEL_S // Viettel-S
+  MISA_AMIS // MISA AMIS
+}
+
+model EInvoice {
+  id                String           @id @default(cuid())
+  businessProfileId String
+  taxPeriodId       String?
+
+  provider          EInvoiceProvider
+  status            EInvoiceStatus   @default(DRAFT)
+
+  // Invoice header fields
+  invoiceNumber     String?          // Assigned by provider after submission
+  invoiceSeries     String           // Ký hiệu (e.g., "1C25TBN")
+  invoiceTemplate   String           // Mẫu số (e.g., "01GTKT0/001")
+  invoiceDate       DateTime
+
+  // Seller
+  sellerTaxCode     String
+  sellerName        String
+  sellerAddress     String
+
+  // Buyer
+  buyerTaxCode      String?
+  buyerName         String?
+  buyerAddress      String?
+  buyerEmail        String?
+
+  // Financials (VND)
+  subtotal          Decimal          @db.Decimal(18, 2)
+  vatRate           Decimal          @db.Decimal(5, 2)
+  vatAmount         Decimal          @db.Decimal(18, 2)
+  totalAmount       Decimal          @db.Decimal(18, 2)
+  description       String
+
+  // XML & signing
+  xmlContent        String?          @db.Text
+  providerInvoiceId String?
+  gdtTransactionId  String?
+  signedAt          DateTime?
+
+  // Lifecycle timestamps
+  submittedAt       DateTime?
+  acceptedAt        DateTime?
+  cancelledAt       DateTime?
+  cancellationReason String?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  businessProfile BusinessProfile  @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  taxPeriod       TaxPeriod?       @relation(fields: [taxPeriodId], references: [id])
+  auditLogs       EInvoiceAuditLog[]
+
+  @@index([businessProfileId, invoiceDate])
+  @@index([businessProfileId, status])
+  @@index([providerInvoiceId])
+  @@map("e_invoices")
+}
+
+// ---------------------------------------------------------------------------
+// E-Invoice Audit Log — immutable append-only log of all GDT API calls.
+// Rows are NEVER updated or deleted — only inserted.
+// ---------------------------------------------------------------------------
+
+model EInvoiceAuditLog {
+  id           String           @id @default(cuid())
+  eInvoiceId   String
+  action       String           // SUBMIT | LOOKUP | CANCEL | SIGN
+  provider     EInvoiceProvider
+  requestBody  String?          @db.Text
+  responseBody String?          @db.Text
+  statusCode   Int?
+  success      Boolean
+  errorMessage String?
+  createdAt    DateTime         @default(now())
+
+  eInvoice EInvoice @relation(fields: [eInvoiceId], references: [id], onDelete: Cascade)
+
+  @@index([eInvoiceId])
+  @@index([createdAt])
+  @@map("e_invoice_audit_logs")
+}
+
+// ---------------------------------------------------------------------------
 // Activity Logs (Nhật ký hoạt động)
 // Audit trail for transaction create/update/delete operations.
 // Retained for 12 months.
@@ -415,4 +533,368 @@ model ActivityLog {
   @@index([businessProfileId, createdAt])
   @@index([userId])
   @@map("activity_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Epic D — CRM: Customer & Supplier master records
+// ---------------------------------------------------------------------------
+
+model Customer {
+  id                String   @id @default(cuid())
+  businessProfileId String
+  name              String   // Tên khách hàng
+  taxCode           String?  // Mã số thuế (optional)
+  phone             String?
+  email             String?
+  address           String?
+  creditLimit       Decimal? @db.Decimal(18, 2) // Hạn mức tín dụng (VND)
+  paymentTermDays   Int      @default(30)        // Số ngày thanh toán
+  outstandingDebt   Decimal  @default(0) @db.Decimal(18, 2) // Updated on transaction
+  isActive          Boolean  @default(true)
+  notes             String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  transactions    Transaction[]   @relation("CustomerTransactions")
+
+  @@index([businessProfileId])
+  @@index([businessProfileId, outstandingDebt])
+  @@map("customers")
+}
+
+model Supplier {
+  id                String   @id @default(cuid())
+  businessProfileId String
+  name              String   // Tên nhà cung cấp
+  taxCode           String?
+  phone             String?
+  email             String?
+  address           String?
+  creditTermDays    Int      @default(30) // Số ngày công nợ
+  outstandingPayable Decimal @default(0) @db.Decimal(18, 2)
+  isActive          Boolean  @default(true)
+  notes             String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  transactions    Transaction[]   @relation("SupplierTransactions")
+
+  @@index([businessProfileId])
+  @@map("suppliers")
+}
+
+// ---------------------------------------------------------------------------
+// Epic F — Document & Receipt Management (OCR)
+// ---------------------------------------------------------------------------
+
+enum OcrStatus {
+  PENDING
+  DONE
+  FAILED
+}
+
+model Document {
+  id                String    @id @default(cuid())
+  businessProfileId String
+  filename          String
+  mimeType          String    @default("image/jpeg")
+  storagePath       String    // MinIO object path: {businessProfileId}/{uuid}/{filename}
+  fileSize          Int?      // bytes
+
+  // OCR results
+  ocrStatus         OcrStatus @default(PENDING)
+  ocrVendor         String?   // Extracted vendor/seller name
+  ocrDate           DateTime? // Extracted transaction date
+  ocrAmount         Decimal?  @db.Decimal(18, 2) // Extracted total amount
+  ocrTaxCode        String?   // Extracted tax code
+  ocrConfidence     Int?      // 0-100 confidence score
+  ocrRawText        String?   @db.Text // Full raw OCR text
+  needsManualReview Boolean   @default(false) // true when confidence < 70
+
+  // Link to transaction
+  transactionId     String?   // Set after user confirms pre-fill
+
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+
+  @@index([businessProfileId])
+  @@index([ocrStatus])
+  @@map("documents")
+}
+
+// ---------------------------------------------------------------------------
+// Epic G — Multi-Location Business Support
+// ---------------------------------------------------------------------------
+
+enum LocationStatus {
+  ACTIVE
+  INACTIVE
+}
+
+model Location {
+  id                String         @id @default(cuid())
+  businessProfileId String
+  name              String         // Tên chi nhánh / địa điểm
+  address           String?
+  managerUserId     String?
+  status            LocationStatus @default(ACTIVE)
+  isDefault         Boolean        @default(false) // Default location for new records
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  inventoryItems  InventoryItem[]  @relation("LocationInventory")
+  transactions    Transaction[]    @relation("LocationTransactions")
+  transfersFrom   StockTransfer[]  @relation("SourceLocation")
+  transfersTo     StockTransfer[]  @relation("DestinationLocation")
+
+  @@index([businessProfileId])
+  @@map("locations")
+}
+
+model StockTransfer {
+  id                 String   @id @default(cuid())
+  businessProfileId  String
+  sourceLocationId   String
+  destLocationId     String
+  inventoryItemId    String
+  quantity           Decimal  @db.Decimal(18, 3)
+  unitCost           Decimal  @db.Decimal(18, 2)
+  transferDate       DateTime
+  notes              String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  sourceLocation     Location      @relation("SourceLocation", fields: [sourceLocationId], references: [id])
+  destLocation       Location      @relation("DestinationLocation", fields: [destLocationId], references: [id])
+  inventoryItem      InventoryItem @relation(fields: [inventoryItemId], references: [id])
+
+  @@index([businessProfileId, transferDate])
+  @@map("stock_transfers")
+}
+
+// ---------------------------------------------------------------------------
+// Epic E — Payroll & Employee Management
+// ---------------------------------------------------------------------------
+
+enum PayrollRunStatus {
+  DRAFT
+  CONFIRMED
+  CANCELLED
+}
+
+model Employee {
+  id                String   @id @default(cuid())
+  businessProfileId String
+  fullName          String   // Tên nhân viên
+  nationalId        String?  // CCCD/CMND
+  role              String?  // Chức vụ
+  baseSalary        Decimal  @db.Decimal(18, 2)
+  startDate         DateTime
+  numDependents     Int      @default(0)
+  isActive          Boolean  @default(true)
+  notes             String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  payrollEntries  PayrollEntry[]
+
+  @@index([businessProfileId])
+  @@map("employees")
+}
+
+model PayrollRun {
+  id                String           @id @default(cuid())
+  businessProfileId String
+  year              Int
+  month             Int              // 1-12
+  status            PayrollRunStatus @default(DRAFT)
+  totalGross        Decimal          @db.Decimal(18, 2)
+  totalNet          Decimal          @db.Decimal(18, 2)
+  totalBhxh         Decimal          @db.Decimal(18, 2)
+  totalBhyt         Decimal          @db.Decimal(18, 2)
+  totalBhtn         Decimal          @db.Decimal(18, 2)
+  totalPit          Decimal          @db.Decimal(18, 2)
+  ledgerTransactionId String?        // FK to auto-posted Transaction
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  entries PayrollEntry[]
+
+  @@unique([businessProfileId, year, month])
+  @@index([businessProfileId])
+  @@map("payroll_runs")
+}
+
+model PayrollEntry {
+  id                 String   @id @default(cuid())
+  payrollRunId       String
+  employeeId         String
+  grossSalary        Decimal  @db.Decimal(18, 2)
+  workedDays         Int
+  totalDays          Int
+  bhxhEmployee       Decimal  @db.Decimal(18, 2)
+  bhytEmployee       Decimal  @db.Decimal(18, 2)
+  bhtnEmployee       Decimal  @db.Decimal(18, 2)
+  personalDeduction  Decimal  @db.Decimal(18, 2)
+  dependentDeduction Decimal  @db.Decimal(18, 2)
+  taxableIncome      Decimal  @db.Decimal(18, 2)
+  pitAmount          Decimal  @db.Decimal(18, 2)
+  netSalary          Decimal  @db.Decimal(18, 2)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  payrollRun PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
+  employee   Employee   @relation(fields: [employeeId], references: [id])
+
+  @@unique([payrollRunId, employeeId])
+  @@index([payrollRunId])
+  @@map("payroll_entries")
+}
+
+// ---------------------------------------------------------------------------
+// Epic H — Smart Notifications & Alerts
+// ---------------------------------------------------------------------------
+
+enum NotificationType {
+  TAX_DEADLINE
+  LOW_STOCK
+  OVERDUE_RECEIVABLE
+  EXPENSE_SPIKE
+  SYSTEM
+}
+
+enum NotificationStatus {
+  UNREAD
+  READ
+  DISMISSED
+}
+
+model Notification {
+  id                String             @id @default(cuid())
+  businessProfileId String
+  userId            String?            // null = broadcast to all users in business
+  type              NotificationType
+  title             String
+  body              String
+  status            NotificationStatus @default(UNREAD)
+  metadata          Json?              // Additional context (e.g., itemId, amount)
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  @@index([businessProfileId, status, createdAt])
+  @@index([userId, status])
+  @@map("notifications")
+}
+
+model NotificationPreference {
+  id                   String  @id @default(cuid())
+  businessProfileId    String
+  userId               String
+  taxDeadlineEnabled   Boolean @default(true)
+  taxDeadlineDaysBefore Json   @default("[7, 3, 1]") // Array of days before deadline
+  lowStockEnabled      Boolean @default(true)
+  overdueReceivableEnabled Boolean @default(true)
+  expenseSpikeEnabled  Boolean @default(true)
+  digestEnabled        Boolean @default(false)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@unique([businessProfileId, userId])
+  @@map("notification_preferences")
+}
+
+model PushSubscription {
+  id                String   @id @default(cuid())
+  businessProfileId String
+  userId            String
+  endpoint          String   @unique
+  p256dhKey         String
+  authKey           String
+  userAgent         String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([businessProfileId, userId])
+  @@map("push_subscriptions")
+}
+
+// ---------------------------------------------------------------------------
+// Epic B — Banking & Digital Payment Integration
+// ---------------------------------------------------------------------------
+
+enum BankId {
+  VCB  // Vietcombank
+  VPB  // VPBank
+  MB   // MB Bank
+  TCB  // Techcombank
+}
+
+enum BankImportStatus {
+  PENDING      // Import queued
+  PROCESSING   // Reconciliation in progress
+  DONE         // Reconciliation complete
+  FAILED       // Fatal parse/import error
+}
+
+enum ReconciliationStatus {
+  MATCHED   // Auto-matched to existing transaction
+  UNMATCHED // Needs manual review
+  IGNORED   // User chose to skip
+}
+
+// One import session per file upload
+model BankImport {
+  id                String          @id @default(cuid())
+  businessProfileId String
+  bankId            BankId
+  filename          String
+  fileFormat        String          // "csv" | "ofx"
+  status            BankImportStatus @default(PENDING)
+  totalRows         Int             @default(0)
+  matchedRows       Int             @default(0)
+  unmatchedRows     Int             @default(0)
+  errorMessage      String?
+  importedAt        DateTime        @default(now())
+  completedAt       DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  rawTransactions   RawBankTransaction[]
+
+  @@index([businessProfileId, importedAt])
+  @@map("bank_imports")
+}
+
+// Raw transaction rows extracted from bank file — never mutated after insert
+model RawBankTransaction {
+  id                String               @id @default(cuid())
+  importId          String
+  businessProfileId String
+  bankId            BankId
+  // Fields extracted from file
+  bankRef           String?              // Bank's own reference / transaction ID
+  date              DateTime
+  description       String
+  amount            Decimal              @db.Decimal(18, 2) // Positive = credit, Negative = debit
+  balance           Decimal?             @db.Decimal(18, 2) // Running balance if provided
+  rawRow            Json                 // Original parsed row for audit
+  // Reconciliation result
+  reconciliationStatus ReconciliationStatus @default(UNMATCHED)
+  matchedTransactionId String?            // FK → Transaction.id (set when MATCHED)
+  matchScore           Int?               // 0-100 confidence score
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  import            BankImport @relation(fields: [importId], references: [id], onDelete: Cascade)
+
+  @@index([businessProfileId, date])
+  @@index([importId])
+  @@index([reconciliationStatus])
+  @@map("raw_bank_transactions")
 }

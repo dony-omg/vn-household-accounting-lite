@@ -13,8 +13,8 @@ test.describe('Home page', () => {
     await expect(page.getByRole('heading', { name: /welcome to vn household accounting lite/i })).toBeVisible()
   })
 
-  test('has Home navigation link', async ({ page }) => {
-    await expect(page.getByRole('link', { name: 'Home' })).toBeVisible()
+  test('has VN Accounting navigation link', async ({ page }) => {
+    await expect(page.getByRole('link', { name: /VN Accounting/i })).toBeVisible()
   })
 
   test('displays footer with copyright', async ({ page }) => {
