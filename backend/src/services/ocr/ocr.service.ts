@@ -118,6 +118,7 @@ function computeConfidence(result: Omit<OcrResult, 'confidence' | 'needsManualRe
 async function runTesseract(imageBuffer: Buffer): Promise<string> {
   try {
     // Dynamic import so that build doesn't fail if tesseract.js is absent
+    // @ts-ignore – optional peer dependency, absence handled by catch block below
     const Tesseract = await import('tesseract.js');
     const worker = await Tesseract.createWorker('vie+eng');
     const { data } = await worker.recognize(imageBuffer);
