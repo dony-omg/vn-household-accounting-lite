@@ -1,6 +1,10 @@
 /**
  * Analytics routes — Epic C
  *
+ * Access control:
+ *   - All analytics and export routes require ACCOUNTANT or OWNER role.
+ *   - STAFF cannot view financial summaries or export reports.
+ *
  * GET  /analytics/cash-flow?businessProfileId=&horizon=30|60|90
  * GET  /analytics/revenue-expense?businessProfileId=&period=monthly|quarterly|ytd
  * GET  /analytics/health-score?businessProfileId=
@@ -16,8 +20,12 @@ import {
   getTaxLiability,
   exportAnalytics,
 } from '../controllers/analytics.controller';
+import { authenticate, requireAccountant } from '../middleware/authenticate';
 
 const router = Router();
+
+// All analytics routes require at least ACCOUNTANT role
+router.use(authenticate, requireAccountant);
 
 router.get('/cash-flow', getCashFlowForecast);
 router.get('/revenue-expense', getRevenueExpense);

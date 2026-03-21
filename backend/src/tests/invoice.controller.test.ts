@@ -1,12 +1,37 @@
 /**
- * Unit tests for invoice.controller.ts
+ * invoice.controller.test.ts
  *
- * Tests the handler functions directly with mock req/res/next objects.
- * Prisma is mocked; invoice service functions are mocked.
+ * Unit tests for invoice controller handlers.
+ * The invoice service is mocked so tests exercise only the HTTP
+ * request/response handling layer.
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { Request, Response, NextFunction } from 'express'
+
+// ---------------------------------------------------------------------------
+// Mock the invoice service before importing controller
+// ---------------------------------------------------------------------------
+const { serviceMock } = vi.hoisted(() => {
+  const serviceMock = {
+    createAndSubmitInvoice: vi.fn(),
+    listInvoices: vi.fn(),
+    getInvoice: vi.fn(),
+    lookupInvoiceStatus: vi.fn(),
+    cancelInvoice: vi.fn(),
+    buildProvider: vi.fn(),
+    registerProvider: vi.fn(),
+  }
+  return { serviceMock }
+})
+
+vi.mock('../services/invoice/invoice.service', () => serviceMock)
+vi.mock('@prisma/client', () => ({
+  PrismaClient: vi.fn().mockImplementation(() => ({})),
+  EInvoiceProvider: {},
+  EInvoiceStatus: {},
+}))
+
 import {
   createInvoiceHandler,
   listInvoicesHandler,
@@ -16,95 +41,83 @@ import {
 } from '../controllers/invoice.controller'
 
 // ---------------------------------------------------------------------------
-// Mock invoice service
-// ---------------------------------------------------------------------------
-vi.mock('../services/invoice/invoice.service', () => ({
-  createAndSubmitInvoice: vi.fn(),
-  lookupInvoiceStatus: vi.fn(),
-  cancelInvoice: vi.fn(),
-  getInvoice: vi.fn(),
-  listInvoices: vi.fn(),
-  buildProvider: vi.fn(),
-  registerProvider: vi.fn(),
-}))
-
-import {
-  createAndSubmitInvoice,
-  lookupInvoiceStatus,
-  cancelInvoice,
-  getInvoice,
-  listInvoices,
-  buildProvider,
-  registerProvider,
-} from '../services/invoice/invoice.service'
-
-// ---------------------------------------------------------------------------
-// Sample data
+// Mock request/response factory
 // ---------------------------------------------------------------------------
 
-const mockInvoice = {
-  id: 'inv-1',
-  businessProfileId: 'biz-1',
-  provider: 'VNPT',
-  status: 'SUBMITTED',
-  invoiceSeries: '1C25TBN',
-  invoiceTemplate: '01GTKT0/001',
-  invoiceDate: new Date('2026-03-17'),
-  totalAmount: 1100000,
-  createdAt: new Date(),
+interface MockRequest extends Partial<Request> {
+  businessProfileId?: string
 }
 
-const validCreateBody = {
-  provider: 'VNPT',
-  providerConfig: { baseUrl: 'https://test.com', username: 'u', password: 'p' },
-  invoiceTemplate: '01GTKT0/001',
-  invoiceSeries: '1C25TBN',
-  invoiceDate: '2026-03-17',
-  seller: { taxCode: '0123456789', name: 'Cửa hàng ABC', address: '123 HCM' },
-  buyer: { taxCode: '9876543210', name: 'Công ty XYZ', address: '456 HCM', email: 'xyz@example.com' },
-  lineItems: [{ lineNumber: 1, description: 'Hàng hóa A', unit: 'cái', quantity: 10, unitPrice: 100000, lineTotal: 1000000, vatRate: 10, vatAmount: 100000 }],
-  subtotal: 1000000,
-  vatAmount: 100000,
-  totalAmount: 1100000,
-  paymentMethod: 'TM/CK',
-}
-
-// ---------------------------------------------------------------------------
-// Helper to build mock req/res/next
-// ---------------------------------------------------------------------------
-
-function makeReq(overrides: Partial<Request> & { businessProfileId?: string } = {}): Request {
+function makeReq(overrides: MockRequest = {}): Request {
   return {
-    businessProfileId: 'biz-1',
-    body: {},
     params: {},
     query: {},
+    body: {},
     ...overrides,
   } as unknown as Request
 }
 
 function makeRes() {
   const res = {
-    status: vi.fn(),
-    json: vi.fn(),
+    statusCode: 200,
+    body: undefined as unknown,
+    status: vi.fn().mockReturnThis() as unknown as Response['status'],
+    json: vi.fn().mockImplementation(function (this: ReturnType<typeof makeRes>, data: unknown) {
+      this.body = data
+      return this
+    }),
   }
-  res.status.mockReturnValue(res)
-  return res as unknown as Response
+  // capture status calls
+  const originalStatus = res.status
+  res.status = vi.fn().mockImplementation((code: number) => {
+    res.statusCode = code
+    return res
+  }) as unknown as Response['status']
+  void originalStatus
+  return res
 }
 
 function makeNext(): NextFunction {
-  return vi.fn() as unknown as NextFunction
+  return vi.fn() as NextFunction
+}
+
+const mockInvoice = {
+  id: 'inv-001',
+  businessProfileId: 'biz-001',
+  provider: 'VNPT',
+  status: 'SUBMITTED',
+  invoiceSeries: '1C25TBN',
+  invoiceTemplate: '01GTKT0/001',
+  invoiceDate: new Date('2026-03-17'),
+  subtotal: 1000000,
+  vatAmount: 100000,
+  totalAmount: 1100000,
+}
+
+const validBody = {
+  provider: 'VNPT',
+  providerConfig: { baseUrl: 'https://hddt.vnpt.vn', username: 'u', password: 'p' },
+  invoiceTemplate: '01GTKT0/001',
+  invoiceSeries: '1C25TBN',
+  invoiceDate: '2026-03-17',
+  seller: { taxCode: '0123456789', name: 'Cửa hàng ABC', address: 'abc', phone: '090', email: 'a@b.com' },
+  buyer: { taxCode: '9876543210', name: 'Cty XYZ', address: 'xyz', email: 'x@y.com' },
+  lineItems: [{ lineNumber: 1, description: 'Item', unit: 'cái', quantity: 1, unitPrice: 100000, lineTotal: 100000, vatRate: 10, vatAmount: 10000 }],
+  subtotal: 100000,
+  vatAmount: 10000,
+  totalAmount: 110000,
+  paymentMethod: 'TM/CK',
 }
 
 beforeEach(() => {
   vi.clearAllMocks()
-  ;(createAndSubmitInvoice as any).mockResolvedValue(mockInvoice)
-  ;(lookupInvoiceStatus as any).mockResolvedValue({ invoice: mockInvoice, providerStatus: { status: 'ACCEPTED' } })
-  ;(cancelInvoice as any).mockResolvedValue({ ...mockInvoice, status: 'CANCELLED' })
-  ;(getInvoice as any).mockResolvedValue({ ...mockInvoice, auditLogs: [] })
-  ;(listInvoices as any).mockResolvedValue({ invoices: [mockInvoice], total: 1, page: 1, pageSize: 20 })
-  ;(buildProvider as any).mockReturnValue({ providerName: 'VNPT' })
-  ;(registerProvider as any).mockImplementation(() => {})
+  serviceMock.createAndSubmitInvoice.mockResolvedValue(mockInvoice)
+  serviceMock.listInvoices.mockResolvedValue({ invoices: [mockInvoice], total: 1, page: 1, pageSize: 20 })
+  serviceMock.getInvoice.mockResolvedValue({ ...mockInvoice, auditLogs: [] })
+  serviceMock.lookupInvoiceStatus.mockResolvedValue({ invoice: mockInvoice, providerStatus: { status: 'ACCEPTED' } })
+  serviceMock.cancelInvoice.mockResolvedValue({ ...mockInvoice, status: 'CANCELLED' })
+  serviceMock.buildProvider.mockReturnValue({ providerName: 'VNPT' })
+  serviceMock.registerProvider.mockReturnValue(undefined)
 })
 
 // ===========================================================================
@@ -112,104 +125,127 @@ beforeEach(() => {
 // ===========================================================================
 
 describe('createInvoiceHandler', () => {
-  it('returns 400 for missing provider', async () => {
-    const req = makeReq({ body: { ...validCreateBody, provider: undefined } })
+  it('calls next(err) when businessProfileId is missing', async () => {
+    const req = makeReq({ body: validBody })
     const res = makeRes()
     const next = makeNext()
 
-    await createInvoiceHandler(req, res, next)
-
-    expect(res.status).toHaveBeenCalledWith(400)
-    expect(res.json).toHaveBeenCalledWith({ error: expect.stringContaining('provider') })
-  })
-
-  it('returns 400 for invalid provider type', async () => {
-    const req = makeReq({ body: { ...validCreateBody, provider: 'INVALID' } })
-    const res = makeRes()
-    const next = makeNext()
-
-    await createInvoiceHandler(req, res, next)
-
-    expect(res.status).toHaveBeenCalledWith(400)
-    expect(res.json).toHaveBeenCalledWith({ error: expect.stringContaining('VNPT') })
-  })
-
-  it('calls next(err) when not authenticated', async () => {
-    const req = makeReq({ businessProfileId: undefined })
-    const res = makeRes()
-    const next = makeNext()
-
-    await createInvoiceHandler(req, res, next)
+    await createInvoiceHandler(req, res as unknown as Response, next)
 
     expect(next).toHaveBeenCalledWith(expect.any(Error))
+    const err = (next as ReturnType<typeof vi.fn>).mock.calls[0]![0] as Error
+    expect(err.message).toBe('Not authenticated')
+  })
+
+  it('returns 400 when provider is missing', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', body: { ...validBody, provider: undefined } })
+    const res = makeRes()
+    const next = makeNext()
+
+    await createInvoiceHandler(req, res as unknown as Response, next)
+
+    expect(res.statusCode).toBe(400)
+    expect((res.body as { error: string }).error).toContain('provider must be one of')
+  })
+
+  it('returns 400 when provider is invalid', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', body: { ...validBody, provider: 'BAD_PROVIDER' } })
+    const res = makeRes()
+    const next = makeNext()
+
+    await createInvoiceHandler(req, res as unknown as Response, next)
+
+    expect(res.statusCode).toBe(400)
+    expect((res.body as { error: string }).error).toContain('provider must be one of')
+  })
+
+  it('returns 400 for empty provider string', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', body: { ...validBody, provider: '' } })
+    const res = makeRes()
+    const next = makeNext()
+
+    await createInvoiceHandler(req, res as unknown as Response, next)
+
+    expect(res.statusCode).toBe(400)
   })
 
   it('creates invoice and returns 201 on success', async () => {
-    const req = makeReq({ body: validCreateBody })
+    const req = makeReq({ businessProfileId: 'biz-001', body: validBody })
     const res = makeRes()
     const next = makeNext()
 
-    await createInvoiceHandler(req, res, next)
+    await createInvoiceHandler(req, res as unknown as Response, next)
 
-    expect(createAndSubmitInvoice).toHaveBeenCalledWith(
-      expect.objectContaining({ businessProfileId: 'biz-1', provider: 'VNPT' })
-    )
-    expect(res.status).toHaveBeenCalledWith(201)
-    expect(res.json).toHaveBeenCalledWith(mockInvoice)
+    expect(serviceMock.createAndSubmitInvoice).toHaveBeenCalledOnce()
+    expect(res.statusCode).toBe(201)
+    expect(res.body).toEqual(mockInvoice)
   })
 
   it('registers provider when providerConfig is supplied', async () => {
-    const req = makeReq({ body: validCreateBody })
+    const req = makeReq({ businessProfileId: 'biz-001', body: validBody })
     const res = makeRes()
-    const next = makeNext()
+    await createInvoiceHandler(req, res as unknown as Response, makeNext())
 
-    await createInvoiceHandler(req, res, next)
-
-    expect(buildProvider).toHaveBeenCalled()
-    expect(registerProvider).toHaveBeenCalled()
+    expect(serviceMock.buildProvider).toHaveBeenCalledWith('VNPT', expect.objectContaining({ baseUrl: 'https://hddt.vnpt.vn' }))
+    expect(serviceMock.registerProvider).toHaveBeenCalledWith('biz-001', { providerName: 'VNPT' })
   })
 
-  it('skips provider registration when no providerConfig', async () => {
-    const reqBody = { ...validCreateBody }
-    delete reqBody.providerConfig
-    const req = makeReq({ body: reqBody })
+  it('skips provider registration when providerConfig is absent', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', body: { ...validBody, providerConfig: undefined } })
     const res = makeRes()
-    const next = makeNext()
+    await createInvoiceHandler(req, res as unknown as Response, makeNext())
 
-    await createInvoiceHandler(req, res, next)
-
-    expect(registerProvider).not.toHaveBeenCalled()
+    expect(serviceMock.buildProvider).not.toHaveBeenCalled()
+    expect(serviceMock.registerProvider).not.toHaveBeenCalled()
   })
 
-  it('calls next(err) when service throws', async () => {
-    ;(createAndSubmitInvoice as any).mockRejectedValue(new Error('Service error'))
-    const req = makeReq({ body: validCreateBody })
+  it('passes VIETTEL_S provider through validation', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', body: { ...validBody, provider: 'VIETTEL_S' } })
     const res = makeRes()
-    const next = makeNext()
+    await createInvoiceHandler(req, res as unknown as Response, makeNext())
 
-    await createInvoiceHandler(req, res, next)
-
-    expect(next).toHaveBeenCalledWith(expect.objectContaining({ message: 'Service error' }))
+    expect(serviceMock.createAndSubmitInvoice).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'VIETTEL_S' })
+    )
   })
 
-  it('accepts VIETTEL_S provider', async () => {
-    const req = makeReq({ body: { ...validCreateBody, provider: 'VIETTEL_S' } })
+  it('passes MISA_AMIS provider through validation', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', body: { ...validBody, provider: 'MISA_AMIS' } })
     const res = makeRes()
-    const next = makeNext()
+    await createInvoiceHandler(req, res as unknown as Response, makeNext())
 
-    await createInvoiceHandler(req, res, next)
-
-    expect(res.status).toHaveBeenCalledWith(201)
+    expect(serviceMock.createAndSubmitInvoice).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'MISA_AMIS' })
+    )
   })
 
-  it('accepts MISA_AMIS provider', async () => {
-    const req = makeReq({ body: { ...validCreateBody, provider: 'MISA_AMIS' } })
+  it('converts invoiceDate string to Date object', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', body: { ...validBody, invoiceDate: '2026-01-15' } })
+    const res = makeRes()
+    await createInvoiceHandler(req, res as unknown as Response, makeNext())
+
+    const call = serviceMock.createAndSubmitInvoice.mock.calls[0]![0] as { payload: { invoiceDate: Date } }
+    expect(call.payload.invoiceDate).toBeInstanceOf(Date)
+  })
+
+  it('calls next(err) on service error', async () => {
+    serviceMock.createAndSubmitInvoice.mockRejectedValue(new Error('Provider error'))
+    const req = makeReq({ businessProfileId: 'biz-001', body: validBody })
     const res = makeRes()
     const next = makeNext()
 
-    await createInvoiceHandler(req, res, next)
+    await createInvoiceHandler(req, res as unknown as Response, next)
 
-    expect(res.status).toHaveBeenCalledWith(201)
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ message: 'Provider error' }))
+  })
+
+  it('passes taxPeriodId when provided', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', body: { ...validBody, taxPeriodId: 'tp-001' } })
+    const res = makeRes()
+    await createInvoiceHandler(req, res as unknown as Response, makeNext())
+
+    const call = serviceMock.createAndSubmitInvoice.mock.calls[0]![0] as { taxPeriodId: string }
+    expect(call.taxPeriodId).toBe('tp-001')
   })
 })
 
@@ -218,58 +254,77 @@ describe('createInvoiceHandler', () => {
 // ===========================================================================
 
 describe('listInvoicesHandler', () => {
-  it('returns invoices for authenticated business', async () => {
+  it('calls next(err) when not authenticated', async () => {
     const req = makeReq({ query: {} })
     const res = makeRes()
     const next = makeNext()
 
-    await listInvoicesHandler(req, res, next)
+    await listInvoicesHandler(req, res as unknown as Response, next)
 
-    expect(listInvoices).toHaveBeenCalledWith(
-      expect.objectContaining({ businessProfileId: 'biz-1' })
-    )
-    expect(res.json).toHaveBeenCalledWith({ invoices: [mockInvoice], total: 1, page: 1, pageSize: 20 })
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ message: 'Not authenticated' }))
   })
 
-  it('passes query params to service', async () => {
+  it('returns invoice list on success', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', query: {} })
+    const res = makeRes()
+    await listInvoicesHandler(req, res as unknown as Response, makeNext())
+
+    expect(serviceMock.listInvoices).toHaveBeenCalledOnce()
+    expect(res.body).toEqual({ invoices: [mockInvoice], total: 1, page: 1, pageSize: 20 })
+  })
+
+  it('passes status filter from query', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', query: { status: 'SUBMITTED' } })
+    const res = makeRes()
+    await listInvoicesHandler(req, res as unknown as Response, makeNext())
+
+    const call = serviceMock.listInvoices.mock.calls[0]![0] as { status: string }
+    expect(call.status).toBe('SUBMITTED')
+  })
+
+  it('parses from/to date query parameters', async () => {
     const req = makeReq({
-      query: { status: 'SUBMITTED', from: '2026-01-01', to: '2026-03-31', page: '2', pageSize: '5' },
+      businessProfileId: 'biz-001',
+      query: { from: '2026-01-01', to: '2026-03-31' },
     })
     const res = makeRes()
-    const next = makeNext()
+    await listInvoicesHandler(req, res as unknown as Response, makeNext())
 
-    await listInvoicesHandler(req, res, next)
-
-    expect(listInvoices).toHaveBeenCalledWith(
-      expect.objectContaining({
-        status: 'SUBMITTED',
-        from: new Date('2026-01-01'),
-        to: new Date('2026-03-31'),
-        page: 2,
-        pageSize: 5,
-      })
-    )
+    const call = serviceMock.listInvoices.mock.calls[0]![0] as { from: Date; to: Date }
+    expect(call.from).toBeInstanceOf(Date)
+    expect(call.to).toBeInstanceOf(Date)
   })
 
-  it('calls next(err) when not authenticated', async () => {
-    const req = makeReq({ businessProfileId: undefined, query: {} })
+  it('parses page and pageSize from query', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', query: { page: '3', pageSize: '5' } })
+    const res = makeRes()
+    await listInvoicesHandler(req, res as unknown as Response, makeNext())
+
+    const call = serviceMock.listInvoices.mock.calls[0]![0] as { page: number; pageSize: number }
+    expect(call.page).toBe(3)
+    expect(call.pageSize).toBe(5)
+  })
+
+  it('passes undefined for missing optional query params', async () => {
+    const req = makeReq({ businessProfileId: 'biz-001', query: {} })
+    const res = makeRes()
+    await listInvoicesHandler(req, res as unknown as Response, makeNext())
+
+    const call = serviceMock.listInvoices.mock.calls[0]![0] as { from: unknown; to: unknown; status: unknown }
+    expect(call.from).toBeUndefined()
+    expect(call.to).toBeUndefined()
+    expect(call.status).toBeUndefined()
+  })
+
+  it('calls next(err) on service error', async () => {
+    serviceMock.listInvoices.mockRejectedValue(new Error('DB error'))
+    const req = makeReq({ businessProfileId: 'biz-001', query: {} })
     const res = makeRes()
     const next = makeNext()
 
-    await listInvoicesHandler(req, res, next)
+    await listInvoicesHandler(req, res as unknown as Response, next)
 
-    expect(next).toHaveBeenCalledWith(expect.any(Error))
-  })
-
-  it('calls next(err) when service throws', async () => {
-    ;(listInvoices as any).mockRejectedValue(new Error('DB error'))
-    const req = makeReq({ query: {} })
-    const res = makeRes()
-    const next = makeNext()
-
-    await listInvoicesHandler(req, res, next)
-
-    expect(next).toHaveBeenCalledWith(expect.any(Error))
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ message: 'DB error' }))
   })
 })
 
@@ -278,26 +333,24 @@ describe('listInvoicesHandler', () => {
 // ===========================================================================
 
 describe('getInvoiceHandler', () => {
-  it('returns invoice by id', async () => {
-    const req = makeReq({ params: { id: 'inv-1' } })
+  it('returns invoice with audit logs on success', async () => {
+    const req = makeReq({ params: { id: 'inv-001' } })
     const res = makeRes()
-    const next = makeNext()
+    await getInvoiceHandler(req, res as unknown as Response, makeNext())
 
-    await getInvoiceHandler(req, res, next)
-
-    expect(getInvoice).toHaveBeenCalledWith('inv-1')
-    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ id: 'inv-1' }))
+    expect(serviceMock.getInvoice).toHaveBeenCalledWith('inv-001')
+    expect((res.body as { id: string }).id).toBe('inv-001')
   })
 
   it('calls next(err) when invoice not found', async () => {
-    ;(getInvoice as any).mockRejectedValue(new Error('Not found'))
-    const req = makeReq({ params: { id: 'nope' } })
+    serviceMock.getInvoice.mockRejectedValue(new Error('Not found'))
+    const req = makeReq({ params: { id: 'inv-999' } })
     const res = makeRes()
     const next = makeNext()
 
-    await getInvoiceHandler(req, res, next)
+    await getInvoiceHandler(req, res as unknown as Response, next)
 
-    expect(next).toHaveBeenCalledWith(expect.any(Error))
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ message: 'Not found' }))
   })
 })
 
@@ -306,26 +359,24 @@ describe('getInvoiceHandler', () => {
 // ===========================================================================
 
 describe('syncInvoiceStatusHandler', () => {
-  it('syncs status and returns result', async () => {
-    const req = makeReq({ params: { id: 'inv-1' } })
+  it('returns lookup result on success', async () => {
+    const req = makeReq({ params: { id: 'inv-001' } })
     const res = makeRes()
-    const next = makeNext()
+    await syncInvoiceStatusHandler(req, res as unknown as Response, makeNext())
 
-    await syncInvoiceStatusHandler(req, res, next)
-
-    expect(lookupInvoiceStatus).toHaveBeenCalledWith('inv-1')
-    expect(res.json).toHaveBeenCalledWith({ invoice: mockInvoice, providerStatus: { status: 'ACCEPTED' } })
+    expect(serviceMock.lookupInvoiceStatus).toHaveBeenCalledWith('inv-001')
+    expect(res.body).toEqual({ invoice: mockInvoice, providerStatus: { status: 'ACCEPTED' } })
   })
 
-  it('calls next(err) when service throws', async () => {
-    ;(lookupInvoiceStatus as any).mockRejectedValue(new Error('Lookup failed'))
-    const req = makeReq({ params: { id: 'inv-1' } })
+  it('calls next(err) on service error', async () => {
+    serviceMock.lookupInvoiceStatus.mockRejectedValue(new Error('Provider timeout'))
+    const req = makeReq({ params: { id: 'inv-001' } })
     const res = makeRes()
     const next = makeNext()
 
-    await syncInvoiceStatusHandler(req, res, next)
+    await syncInvoiceStatusHandler(req, res as unknown as Response, next)
 
-    expect(next).toHaveBeenCalledWith(expect.any(Error))
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ message: 'Provider timeout' }))
   })
 })
 
@@ -335,46 +386,45 @@ describe('syncInvoiceStatusHandler', () => {
 
 describe('cancelInvoiceHandler', () => {
   it('returns 400 when reason is missing', async () => {
-    const req = makeReq({ params: { id: 'inv-1' }, body: {} })
+    const req = makeReq({ params: { id: 'inv-001' }, body: {} })
     const res = makeRes()
     const next = makeNext()
 
-    await cancelInvoiceHandler(req, res, next)
+    await cancelInvoiceHandler(req, res as unknown as Response, next)
 
-    expect(res.status).toHaveBeenCalledWith(400)
-    expect(res.json).toHaveBeenCalledWith({ error: 'reason is required for cancellation' })
-    expect(cancelInvoice).not.toHaveBeenCalled()
+    expect(res.statusCode).toBe(400)
+    expect((res.body as { error: string }).error).toBe('reason is required for cancellation')
+    expect(next).not.toHaveBeenCalled()
   })
 
   it('returns 400 when reason is empty string', async () => {
-    const req = makeReq({ params: { id: 'inv-1' }, body: { reason: '' } })
+    const req = makeReq({ params: { id: 'inv-001' }, body: { reason: '' } })
     const res = makeRes()
     const next = makeNext()
 
-    await cancelInvoiceHandler(req, res, next)
+    await cancelInvoiceHandler(req, res as unknown as Response, next)
 
-    expect(res.status).toHaveBeenCalledWith(400)
+    expect(res.statusCode).toBe(400)
+    expect((res.body as { error: string }).error).toBe('reason is required for cancellation')
   })
 
-  it('cancels invoice with valid reason', async () => {
-    const req = makeReq({ params: { id: 'inv-1' }, body: { reason: 'Duplicate' } })
+  it('cancels invoice and returns result on success', async () => {
+    const req = makeReq({ params: { id: 'inv-001' }, body: { reason: 'Nhập sai' } })
     const res = makeRes()
-    const next = makeNext()
+    await cancelInvoiceHandler(req, res as unknown as Response, makeNext())
 
-    await cancelInvoiceHandler(req, res, next)
-
-    expect(cancelInvoice).toHaveBeenCalledWith('inv-1', 'Duplicate')
-    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ status: 'CANCELLED' }))
+    expect(serviceMock.cancelInvoice).toHaveBeenCalledWith('inv-001', 'Nhập sai')
+    expect((res.body as { status: string }).status).toBe('CANCELLED')
   })
 
-  it('calls next(err) when service throws', async () => {
-    ;(cancelInvoice as any).mockRejectedValue(new Error('Already cancelled'))
-    const req = makeReq({ params: { id: 'inv-1' }, body: { reason: 'Test' } })
+  it('calls next(err) on service error', async () => {
+    serviceMock.cancelInvoice.mockRejectedValue(new Error('Already cancelled'))
+    const req = makeReq({ params: { id: 'inv-001' }, body: { reason: 'reason' } })
     const res = makeRes()
     const next = makeNext()
 
-    await cancelInvoiceHandler(req, res, next)
+    await cancelInvoiceHandler(req, res as unknown as Response, next)
 
-    expect(next).toHaveBeenCalledWith(expect.any(Error))
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ message: 'Already cancelled' }))
   })
 })

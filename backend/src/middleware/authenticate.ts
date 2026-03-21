@@ -51,15 +51,30 @@ export function authenticate(req: Request, _res: Response, next: NextFunction): 
   }
 }
 
-/** Require that the authenticated user is an OWNER of the business. */
-export function requireOwner(req: Request, _res: Response, next: NextFunction): void {
-  if (!req.auth || req.auth.role !== 'OWNER') {
-    const err: AppError = new Error('Forbidden: owner access required');
-    err.statusCode = 403;
-    return next(err);
-  }
-  next();
+// Role hierarchy: OWNER > ACCOUNTANT > STAFF
+const ROLE_RANK: Record<UserRole, number> = {
+  OWNER: 3,
+  ACCOUNTANT: 2,
+  STAFF: 1,
 }
+
+/** Require minimum role level. Returns an Express middleware. */
+export function requireRole(minRole: UserRole) {
+  return (req: Request, _res: Response, next: NextFunction): void => {
+    if (!req.auth || ROLE_RANK[req.auth.role] < ROLE_RANK[minRole]) {
+      const err: AppError = new Error(`Forbidden: ${minRole.toLowerCase()} access required`)
+      err.statusCode = 403
+      return next(err)
+    }
+    next()
+  }
+}
+
+/** Require OWNER role (user management, invites). */
+export const requireOwner = requireRole('OWNER')
+
+/** Require ACCOUNTANT or above (reports, analytics, tax periods, exports). */
+export const requireAccountant = requireRole('ACCOUNTANT')
 
 /** Require that the request's businessId param matches the token's businessProfileId. */
 export function requireSameBusiness(req: Request, _res: Response, next: NextFunction): void {

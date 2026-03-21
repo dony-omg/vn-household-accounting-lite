@@ -450,3 +450,168 @@ describe('GET /api/banks', () => {
     expect(res.body.length).toBe(4);
   });
 });
+
+// ===========================================================================
+// reconcileImport unit tests — coverage for lines 93-143
+// ===========================================================================
+
+import { reconcileImport } from '../services/bank/reconciliation.engine';
+
+describe('reconcileImport — unit', () => {
+  const baseRaw = {
+    id: 'raw-1',
+    importId: 'imp-1',
+    businessProfileId: 'biz-1',
+    bankId: 'VCB',
+    bankRef: 'FT001',
+    date: new Date('2026-03-10'),
+    description: 'Chuyen tien mua hang ABC',
+    amount: { toString: () => '1000000' },
+    balance: 5000000,
+    rawRow: {},
+    reconciliationStatus: 'UNMATCHED',
+    matchedTransactionId: null,
+    matchScore: null,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+
+  const baseTx = {
+    id: 'tx-1',
+    amount: 1000000,
+    totalAmount: 1000000,
+    date: new Date('2026-03-10'),
+    description: 'Mua hang ABC chuyen tien',
+  };
+
+  function makePrisma(overrides: Record<string, unknown> = {}) {
+    return {
+      rawBankTransaction: {
+        findMany: vi.fn().mockResolvedValue([]),
+        update: vi.fn().mockResolvedValue({ ...baseRaw, reconciliationStatus: 'MATCHED' }),
+      },
+      transaction: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+      ...overrides,
+    } as unknown as import('@prisma/client').PrismaClient;
+  }
+
+  it('returns {matched:0, unmatched:0} when no raw transactions', async () => {
+    const prisma = makePrisma();
+    const result = await reconcileImport(prisma, 'imp-1', 'biz-1');
+    expect(result).toEqual({ matched: 0, unmatched: 0 });
+  });
+
+  it('marks raw transaction as MATCHED when score ≥ 70', async () => {
+    const updateMock = vi.fn().mockResolvedValue({ ...baseRaw, reconciliationStatus: 'MATCHED' });
+    const prisma = makePrisma({
+      rawBankTransaction: {
+        findMany: vi.fn().mockResolvedValue([baseRaw]),
+        update: updateMock,
+      },
+      transaction: {
+        findMany: vi.fn().mockResolvedValue([baseTx]),
+      },
+    });
+
+    const result = await reconcileImport(prisma, 'imp-1', 'biz-1');
+    expect(result.matched).toBe(1);
+    expect(result.unmatched).toBe(0);
+    expect(updateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ reconciliationStatus: 'MATCHED' }),
+      }),
+    );
+  });
+
+  it('marks raw transaction as UNMATCHED when no suitable existing tx', async () => {
+    const unrelatedTx = {
+      id: 'tx-2',
+      amount: 9999999,
+      totalAmount: 9999999,
+      date: new Date('2025-01-01'),
+      description: 'Completely unrelated',
+    };
+
+    const updateMock = vi.fn();
+    const prisma = makePrisma({
+      rawBankTransaction: {
+        findMany: vi.fn().mockResolvedValue([baseRaw]),
+        update: updateMock,
+      },
+      transaction: {
+        findMany: vi.fn().mockResolvedValue([unrelatedTx]),
+      },
+    });
+
+    const result = await reconcileImport(prisma, 'imp-1', 'biz-1');
+    expect(result.matched).toBe(0);
+    expect(result.unmatched).toBe(1);
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it('handles multiple raw transactions, correctly splitting matched/unmatched', async () => {
+    const rawTxns = [
+      { ...baseRaw, id: 'raw-1', description: 'Chuyen tien mua hang ABC', amount: { toString: () => '1000000' } },
+      { ...baseRaw, id: 'raw-2', description: 'Thanh toan dich vu XYZ', amount: { toString: () => '99999' }, date: new Date('2026-03-10') },
+    ];
+
+    const existingTxns = [
+      baseTx, // matches raw-1 (amount+date+desc)
+      // raw-2 won't match anything — different amount entirely
+    ];
+
+    const updateMock = vi.fn().mockResolvedValue({});
+    const prisma = makePrisma({
+      rawBankTransaction: {
+        findMany: vi.fn().mockResolvedValue(rawTxns),
+        update: updateMock,
+      },
+      transaction: {
+        findMany: vi.fn().mockResolvedValue(existingTxns),
+      },
+    });
+
+    const result = await reconcileImport(prisma, 'imp-1', 'biz-1');
+    expect(result.matched).toBe(1);
+    expect(result.unmatched).toBe(1);
+  });
+
+  it('picks best-score tx when multiple candidates exist', async () => {
+    const perfectMatch = { ...baseTx, id: 'tx-perfect' };
+    const poorMatch = { ...baseTx, id: 'tx-poor', amount: 999, totalAmount: 999, date: new Date('2025-01-01'), description: 'unrelated' };
+
+    const updateMock = vi.fn().mockResolvedValue({});
+    const prisma = makePrisma({
+      rawBankTransaction: {
+        findMany: vi.fn().mockResolvedValue([baseRaw]),
+        update: updateMock,
+      },
+      transaction: {
+        findMany: vi.fn().mockResolvedValue([poorMatch, perfectMatch]),
+      },
+    });
+
+    await reconcileImport(prisma, 'imp-1', 'biz-1');
+    expect(updateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ matchedTransactionId: 'tx-perfect' }),
+      }),
+    );
+  });
+});
+
+// computeMatchScore — edge case: txAbs = 0 (line 54)
+describe('computeMatchScore — zero-amount edge case', () => {
+  it('skips amount score when txAbs is 0', async () => {
+    const { computeMatchScore } = await import('../services/bank/reconciliation.engine');
+    const score = computeMatchScore(
+      { amount: 0, date: new Date('2026-03-10'), description: 'test' },
+      { id: 'tx-0', amount: 0, totalAmount: 0, date: new Date('2026-03-10'), description: 'test' },
+    );
+    // Amount score skipped (rawAbs = 0), date same = 40, description match = some
+    expect(score).toBeLessThan(100);
+    expect(score).toBeGreaterThanOrEqual(40);
+  });
+});

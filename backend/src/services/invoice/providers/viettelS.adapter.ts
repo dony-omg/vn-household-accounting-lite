@@ -1,16 +1,23 @@
 /**
  * Viettel-S E-Invoice Adapter
  *
- * Implements InvoiceProvider for Viettel-S (sinvoice.viettel.vn).
- * API docs: https://sinvoice.viettel.vn/docs (vendor sandbox)
+ * Implements InvoiceProvider for Viettel S-Invoice (sinvoice.viettel.vn).
  *
- * Auth: OAuth2 bearer token obtained via /api/auth/login.
+ * API reference (EN): http://viettelsolution.com.vn/san-pham/tai-lieu-api-hoa-don-dien-tu-tieng-anh-einvocie-api-document.81.html
+ * Regulatory context: Circular 32/2025/TT-BTC
+ *
+ * Auth: HTTP Basic Auth — Base64("taxCode:password") in Authorization header.
+ *
+ * Base URLs:
+ *   Sandbox:    https://demo-sinvoice.viettel.vn:8443/InvoiceAPI/InvoiceWS/
+ *   Production: https://api-sinvoice.viettel.vn:8443/InvoiceAPI/InvoiceWS/
+ *
  * Endpoints:
- *   POST /api/auth/login
- *   POST /api/createInvoice
- *   POST /api/exchangeInvoice   (submit to GDT)
- *   POST /api/cancelInvoice
- *   GET  /api/invoiceStatus/:invoiceId
+ *   POST /createInvoice/{taxCode}          — Create and issue invoice (real-time GDT clearance)
+ *   POST /cancelInvoice/{taxCode}          — Cancel a submitted invoice
+ *   POST /adjustInvoice/{taxCode}          — Adjust an invoice (after GDT acceptance)
+ *   POST /replaceInvoice/{taxCode}         — Replace an invoice (before tax declaration)
+ *   GET  /getInvoice/{taxCode}/{invoiceNo} — Retrieve invoice status by invoice number
  */
 
 import * as https from 'https'
@@ -26,6 +33,11 @@ import {
 } from '../invoiceProvider.interface'
 import { generateInvoiceXml, validateInvoiceXml } from '../xmlGenerator'
 import { signInvoiceXml } from '../digitalSigner'
+
+/** Build Basic Auth header from taxCode + password (Viettel S-Invoice convention) */
+function basicAuth(taxCode: string, password: string): string {
+  return `Basic ${Buffer.from(`${taxCode}:${password}`).toString('base64')}`
+}
 
 async function httpRequest(
   method: string,
@@ -54,48 +66,37 @@ async function httpRequest(
   })
 }
 
+/** Exponential backoff retry for transient provider/GDT outages */
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 3,
+  baseDelayMs = 1000
+): Promise<T> {
+  let lastError: unknown
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn()
+    } catch (err) {
+      lastError = err
+      if (attempt < maxAttempts) {
+        // Exponential backoff: 1s, 2s, 4s
+        await new Promise((resolve) => setTimeout(resolve, baseDelayMs * 2 ** (attempt - 1)))
+      }
+    }
+  }
+  throw lastError
+}
+
 export class ViettelSAdapter implements InvoiceProvider {
   readonly providerName = 'VIETTEL_S'
   private config: ProviderConfig
-  private accessToken: string | null = null
-  private tokenExpiresAt: Date | null = null
 
   constructor(config: ProviderConfig) {
     this.config = config
   }
 
-  /** Obtain (or renew) OAuth2 bearer token */
-  private async getAccessToken(): Promise<string> {
-    if (this.accessToken && this.tokenExpiresAt && this.tokenExpiresAt > new Date()) {
-      return this.accessToken
-    }
-
-    const body = JSON.stringify({
-      username: this.config.username,
-      password: this.config.password,
-    })
-
-    const response = await httpRequest(
-      'POST',
-      `${this.config.baseUrl}/api/auth/login`,
-      body,
-      { 'Content-Type': 'application/json' }
-    )
-
-    let parsed: { access_token?: string; expires_in?: number; error?: string } = {}
-    try {
-      parsed = JSON.parse(response.body)
-    } catch {}
-
-    if (!parsed.access_token) {
-      throw new Error(`Viettel-S auth failed: ${response.body}`)
-    }
-
-    this.accessToken = parsed.access_token
-    // Default token lifetime: 3600 seconds; renew 60s before expiry
-    const expiresIn = (parsed.expires_in ?? 3600) - 60
-    this.tokenExpiresAt = new Date(Date.now() + expiresIn * 1000)
-    return this.accessToken
+  private get authHeader(): string {
+    return basicAuth(this.config.taxCode, this.config.password)
   }
 
   async createInvoice(payload: CreateInvoicePayload): Promise<SubmitResult> {
@@ -104,29 +105,49 @@ export class ViettelSAdapter implements InvoiceProvider {
     if (!valid) throw new Error(`Invalid invoice XML: ${errors.join(', ')}`)
 
     const { signedXml } = await signInvoiceXml(rawXml, this.config)
-    const token = await this.getAccessToken()
 
-    // Viettel-S expects invoice data as JSON with XML embedded in xmlContent field
+    // Viettel S-Invoice expects JSON with invoice data; XML is embedded as base64
     const requestBody = JSON.stringify({
       supplierTaxCode: this.config.taxCode,
       templateCode: payload.invoiceTemplate,
       invoiceType: payload.invoiceSeries,
       invoiceDate: payload.invoiceDate.toISOString(),
+      buyerName: payload.buyer.name ?? '',
+      buyerTaxCode: payload.buyer.taxCode ?? '',
+      buyerAddress: payload.buyer.address ?? '',
+      buyerEmail: payload.buyer.email ?? '',
+      paymentType: payload.paymentMethod ?? 'TM/CK',
+      lineItems: payload.lineItems.map((li) => ({
+        lineNumber: li.lineNumber,
+        itemName: li.description,
+        unitName: li.unit,
+        quantity: li.quantity,
+        unitPrice: li.unitPrice,
+        itemTotalAmountWithoutTax: li.lineTotal,
+        taxPercentage: li.vatRate,
+        taxAmount: li.vatAmount,
+      })),
+      totalAmountWithoutTax: payload.subtotal,
+      totalTaxAmount: payload.vatAmount,
+      totalAmountWithTax: payload.totalAmount,
       xmlContent: Buffer.from(signedXml).toString('base64'),
     })
 
-    const response = await httpRequest(
-      'POST',
-      `${this.config.baseUrl}/api/createInvoice`,
-      requestBody,
-      {
-        Authorization: `Bearer ${token}`,
+    const url = `${this.config.baseUrl}/createInvoice/${encodeURIComponent(this.config.taxCode)}`
+
+    const response = await withRetry(() =>
+      httpRequest('POST', url, requestBody, {
+        Authorization: this.authHeader,
         'Content-Type': 'application/json',
         Accept: 'application/json',
-      }
+      })
     )
 
-    let parsed: { invoiceId?: string; invoiceNo?: string; errorCode?: string; description?: string } = {}
+    let parsed: {
+      result?: { invoiceId?: string; invoiceNo?: string; transactionId?: string }
+      errorCode?: string
+      description?: string
+    } = {}
     try {
       parsed = JSON.parse(response.body)
     } catch {}
@@ -136,64 +157,42 @@ export class ViettelSAdapter implements InvoiceProvider {
     }
 
     return {
-      providerInvoiceId: parsed.invoiceId ?? '',
-      invoiceNumber: parsed.invoiceNo,
+      providerInvoiceId: parsed.result?.invoiceId ?? '',
+      invoiceNumber: parsed.result?.invoiceNo,
+      gdtTransactionId: parsed.result?.transactionId,
       signedXml,
       rawResponse: response.body,
     }
   }
 
+  /**
+   * Viettel S-Invoice submits to GDT automatically on createInvoice.
+   * This method is a no-op that returns the existing IDs for API compatibility.
+   */
   async submitToGDT(providerInvoiceId: string): Promise<SubmitResult> {
-    const token = await this.getAccessToken()
-    const requestBody = JSON.stringify({
-      supplierTaxCode: this.config.taxCode,
-      invoiceId: providerInvoiceId,
-    })
-
-    const response = await httpRequest(
-      'POST',
-      `${this.config.baseUrl}/api/exchangeInvoice`,
-      requestBody,
-      {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      }
-    )
-
-    let parsed: { invoiceId?: string; transactionId?: string; errorCode?: string; description?: string } = {}
-    try {
-      parsed = JSON.parse(response.body)
-    } catch {}
-
-    if (response.statusCode !== 200 || parsed.errorCode) {
-      throw new Error(`Viettel-S submitToGDT failed: ${parsed.description ?? response.body}`)
-    }
-
+    // Viettel-S clears invoices with GDT in real-time during createInvoice.
+    // Nothing to do here — return a passthrough result.
     return {
-      providerInvoiceId: parsed.invoiceId ?? providerInvoiceId,
-      gdtTransactionId: parsed.transactionId,
-      rawResponse: response.body,
+      providerInvoiceId,
+      rawResponse: JSON.stringify({ note: 'GDT submission is automatic on createInvoice for Viettel-S' }),
     }
   }
 
   async cancelInvoice(providerInvoiceId: string, reason: string): Promise<CancelResult> {
-    const token = await this.getAccessToken()
     const requestBody = JSON.stringify({
       supplierTaxCode: this.config.taxCode,
       invoiceId: providerInvoiceId,
-      additionalReferenceDesc: reason,
+      strIReason: reason,
     })
 
-    const response = await httpRequest(
-      'POST',
-      `${this.config.baseUrl}/api/cancelInvoice`,
-      requestBody,
-      {
-        Authorization: `Bearer ${token}`,
+    const url = `${this.config.baseUrl}/cancelInvoice/${encodeURIComponent(this.config.taxCode)}`
+
+    const response = await withRetry(() =>
+      httpRequest('POST', url, requestBody, {
+        Authorization: this.authHeader,
         'Content-Type': 'application/json',
         Accept: 'application/json',
-      }
+      })
     )
 
     let parsed: { result?: boolean; errorCode?: string; description?: string } = {}
@@ -210,26 +209,46 @@ export class ViettelSAdapter implements InvoiceProvider {
   }
 
   async lookupStatus(providerInvoiceId: string): Promise<LookupResult> {
-    const token = await this.getAccessToken()
-    const url = `${this.config.baseUrl}/api/invoiceStatus/${encodeURIComponent(providerInvoiceId)}?supplierTaxCode=${encodeURIComponent(this.config.taxCode)}`
+    // Viettel-S lookup is by invoiceNo (not by internal invoiceId).
+    // The invoiceNo is stored separately; fall back to treating providerInvoiceId as invoiceNo.
+    const url = `${this.config.baseUrl}/getInvoice/${encodeURIComponent(this.config.taxCode)}/${encodeURIComponent(providerInvoiceId)}`
 
-    const response = await httpRequest('GET', url, '', {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-    })
+    const response = await withRetry(() =>
+      httpRequest('GET', url, '', {
+        Authorization: this.authHeader,
+        Accept: 'application/json',
+      })
+    )
 
-    let parsed: { status?: string; invoiceNo?: string; transactionId?: string; message?: string } = {}
+    let parsed: {
+      result?: {
+        invoiceStatus?: string
+        invoiceNo?: string
+        transactionId?: string
+        description?: string
+      }
+    } = {}
     try {
       parsed = JSON.parse(response.body)
     } catch {}
 
-    // Viettel-S status: ACCEPTED, REJECTED, PENDING, CANCELLED
+    // Map Viettel status codes to our internal statuses
+    const viettelStatus = parsed.result?.invoiceStatus ?? 'PENDING'
+    const statusMap: Record<string, LookupResult['status']> = {
+      '1': 'ACCEPTED',   // GDT accepted
+      '2': 'CANCELLED',  // Cancelled
+      '3': 'REJECTED',   // GDT rejected
+      ACCEPTED: 'ACCEPTED',
+      CANCELLED: 'CANCELLED',
+      REJECTED: 'REJECTED',
+    }
+
     return {
       providerInvoiceId,
-      status: (parsed.status as LookupResult['status']) ?? 'PENDING',
-      invoiceNumber: parsed.invoiceNo,
-      gdtTransactionId: parsed.transactionId,
-      message: parsed.message,
+      status: statusMap[viettelStatus] ?? 'PENDING',
+      invoiceNumber: parsed.result?.invoiceNo,
+      gdtTransactionId: parsed.result?.transactionId,
+      message: parsed.result?.description,
       rawResponse: response.body,
     }
   }

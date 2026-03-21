@@ -50,6 +50,7 @@ import {
 } from 'recharts'
 import { useTransactionStore } from '../store/transactionStore'
 import { useBusinessStore } from '../store/businessStore'
+import { useInventoryStore } from '../store/inventoryStore'
 import { formatVND } from '../utils/currency'
 import type { Transaction } from '../types'
 import { SECTOR_RATES } from '../types'
@@ -224,6 +225,27 @@ function buildCategoryData(transactions: Transaction[]) {
       count,
     }))
     .sort((a, b) => b.loi_nhuan - a.loi_nhuan)
+}
+
+// ---------------------------------------------------------------------------
+// Top products by revenue potential (inventory-based)
+// ---------------------------------------------------------------------------
+
+function buildTopProductsData(items: import('../types').InventoryItem[]) {
+  return items
+    .filter((item) => item.sellPrice > 0)
+    .map((item) => ({
+      name: item.name.length > 20 ? item.name.slice(0, 18) + '…' : item.name,
+      fullName: item.name,
+      sku: item.sku,
+      margin: item.sellPrice - item.costPrice,
+      sellPrice: item.sellPrice,
+      quantity: item.quantity,
+      revenue: item.sellPrice * item.quantity,
+      profit: (item.sellPrice - item.costPrice) * item.quantity,
+    }))
+    .sort((a, b) => b.profit - a.profit)
+    .slice(0, 8)
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +440,7 @@ function exportToPDF(
 export function AnalyticsPage() {
   const transactions = useTransactionStore((s) => s.transactions)
   const profile = useBusinessStore((s) => s.profile)
+  const inventoryItems = useInventoryStore((s) => s.items)
 
   const [forecastDays, setForecastDays] = useState<ForecastDays>(30)
   const [trendPeriod, setTrendPeriod] = useState<TrendPeriod>('monthly')
@@ -440,6 +463,7 @@ export function AnalyticsPage() {
   const categoryData = useMemo(() => buildCategoryData(filteredTxns), [filteredTxns])
   const taxData = useMemo(() => buildTaxData(filteredTxns, profile?.sector), [filteredTxns, profile?.sector])
   const health = useMemo(() => computeHealthScore(transactions), [transactions])
+  const topProductsData = useMemo(() => buildTopProductsData(inventoryItems), [inventoryItems])
 
   // Summary stats
   const totalRevenue = filteredTxns.filter((t) => t.type === 'revenue').reduce((s, t) => s + t.amount, 0)
@@ -674,6 +698,87 @@ export function AnalyticsPage() {
             </div>
           </div>
         )}
+      </Card>
+
+      {/* Top-selling products */}
+      <Card title="Sản phẩm bán chạy nhất (theo lợi nhuận tiềm năng)" style={{ marginBottom: 24 }}>
+        {loading ? (
+          <Skeleton active paragraph={{ rows: 4 }} />
+        ) : topProductsData.length === 0 ? (
+          <Text type="secondary">Chưa có dữ liệu sản phẩm trong kho</Text>
+        ) : (
+          <Row gutter={[16, 16]}>
+            <Col xs={24} lg={14}>
+              <div style={{ overflowX: 'auto' }}>
+                <div style={{ minWidth: 400 }}>
+                  <ResponsiveContainer width="100%" height={280}>
+                    <BarChart
+                      data={topProductsData}
+                      layout="vertical"
+                      margin={{ top: 5, right: 20, left: 10, bottom: 5 }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
+                      <XAxis type="number" tickFormatter={formatAxisVND} tick={{ fontSize: 11 }} />
+                      <YAxis
+                        type="category"
+                        dataKey="name"
+                        tick={{ fontSize: 11 }}
+                        width={130}
+                      />
+                      <RechartsTooltip
+                        content={({ active, payload }) => {
+                          if (!active || !payload?.length) return null
+                          const d = payload[0].payload
+                          return (
+                            <div style={{ background: '#fff', border: '1px solid #f0f0f0', padding: '8px 12px', borderRadius: 6 }}>
+                              <div style={{ fontWeight: 600, marginBottom: 4 }}>{d.fullName}</div>
+                              <div style={{ fontSize: 13 }}>SKU: {d.sku}</div>
+                              <div style={{ fontSize: 13 }}>Giá bán: {formatVND(d.sellPrice)}</div>
+                              <div style={{ fontSize: 13 }}>Lợi nhuận/đơn vị: {formatVND(d.margin)}</div>
+                              <div style={{ fontSize: 13 }}>Tồn kho: {d.quantity}</div>
+                              <div style={{ fontSize: 13, color: '#52c41a' }}>Lợi nhuận tiềm năng: {formatVND(d.profit)}</div>
+                            </div>
+                          )
+                        }}
+                      />
+                      <Bar dataKey="profit" name="Lợi nhuận tiềm năng" radius={[0, 2, 2, 0]}>
+                        {topProductsData.map((_, index) => (
+                          <Cell key={index} fill={COLORS[index % COLORS.length]} />
+                        ))}
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              </div>
+            </Col>
+            <Col xs={24} lg={10}>
+              <ResponsiveContainer width="100%" height={280}>
+                <PieChart>
+                  <Pie
+                    data={topProductsData}
+                    dataKey="revenue"
+                    nameKey="name"
+                    cx="50%"
+                    cy="50%"
+                    outerRadius={90}
+                    label={(props) =>
+                      `${(props as { name?: string }).name ?? ''} ${((props.percent ?? 0) * 100).toFixed(0)}%`
+                    }
+                    labelLine={false}
+                  >
+                    {topProductsData.map((_, index) => (
+                      <Cell key={index} fill={COLORS[index % COLORS.length]} />
+                    ))}
+                  </Pie>
+                  <RechartsTooltip formatter={(v) => formatVND(Number(v))} />
+                </PieChart>
+              </ResponsiveContainer>
+            </Col>
+          </Row>
+        )}
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          Xếp hạng theo lợi nhuận tiềm năng (biên lợi nhuận × tồn kho). Cập nhật theo dữ liệu kho hàng.
+        </Text>
       </Card>
 
       <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>

@@ -16,6 +16,7 @@
 
 import { Request, Response, NextFunction } from 'express';
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { UserRole } from '@prisma/client';
 import prisma from '../config/database';
@@ -310,5 +311,237 @@ export async function changePassword(req: Request, res: Response, next: NextFunc
     res.json({ data: { message: 'Password changed successfully' } });
   } catch (err) {
     next(err);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Invite flow (US-6.6, US-6.7) — Owner sends invite link; invitee sets password
+// ---------------------------------------------------------------------------
+
+const INVITE_EXPIRE_HOURS = 48
+
+/**
+ * POST /businesses/:businessId/users/invite
+ * Body: { email, role }
+ * Owner-only. Creates a pending invite and returns the invite token.
+ * In production, send the token via email (email service integration pending).
+ */
+export async function inviteUser(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { businessId } = req.params as { businessId: string }
+    const { email, role } = req.body as { email?: string; role?: UserRole }
+
+    if (!email) {
+      const err: AppError = new Error('email is required')
+      err.statusCode = 400
+      return next(err)
+    }
+
+    const allowedRoles: UserRole[] = ['ACCOUNTANT', 'STAFF']
+    if (role && !allowedRoles.includes(role)) {
+      const err: AppError = new Error('role must be ACCOUNTANT or STAFF')
+      err.statusCode = 400
+      return next(err)
+    }
+
+    const inviterUserId = req.auth?.userId
+    if (!inviterUserId) {
+      const err: AppError = new Error('Not authenticated')
+      err.statusCode = 401
+      return next(err)
+    }
+
+    // Check staff limit
+    const currentCount = await prisma.user.count({
+      where: { businessProfileId: businessId, isActive: true },
+    })
+    if (currentCount >= MAX_STAFF_PER_BUSINESS + 1) { // +1 for owner
+      const err: AppError = new Error(`Staff limit of ${MAX_STAFF_PER_BUSINESS} reached`)
+      err.statusCode = 422
+      return next(err)
+    }
+
+    // Invalidate any existing pending invite for this email
+    await prisma.userInvite.deleteMany({
+      where: { businessProfileId: businessId, email, acceptedAt: null },
+    })
+
+    const token = crypto.randomBytes(32).toString('hex')
+    const expiresAt = new Date(Date.now() + INVITE_EXPIRE_HOURS * 60 * 60 * 1000)
+
+    const invite = await prisma.userInvite.create({
+      data: {
+        businessProfileId: businessId,
+        email,
+        role: role ?? 'STAFF',
+        token,
+        expiresAt,
+        invitedByUserId: inviterUserId,
+      },
+    })
+
+    // Audit log
+    await prisma.activityLog.create({
+      data: {
+        businessProfileId: businessId,
+        userId: inviterUserId,
+        action: 'INVITE_SENT',
+        entityType: 'USER_INVITE',
+        entityId: invite.id,
+        details: { email, role: invite.role },
+      },
+    })
+
+    // TODO: In production, send invite token via email.
+    // For now, return the token directly so the board/admin can forward it.
+    res.status(201).json({
+      data: {
+        inviteId: invite.id,
+        email,
+        role: invite.role,
+        expiresAt: invite.expiresAt,
+        // Token would be sent via email; returned here for development/testing
+        inviteToken: token,
+      },
+    })
+  } catch (err) {
+    next(err)
+  }
+}
+
+/**
+ * POST /businesses/:businessId/users/accept-invite
+ * Body: { token, username, password }
+ * Public endpoint. Invitee accepts invite and sets their credentials.
+ */
+export async function acceptInvite(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { businessId } = req.params as { businessId: string }
+    const { token, username, password } = req.body as {
+      token?: string
+      username?: string
+      password?: string
+    }
+
+    if (!token || !username || !password) {
+      const err: AppError = new Error('token, username, and password are required')
+      err.statusCode = 400
+      return next(err)
+    }
+
+    if (password.length < 8) {
+      const err: AppError = new Error('password must be at least 8 characters')
+      err.statusCode = 400
+      return next(err)
+    }
+
+    const invite = await prisma.userInvite.findFirst({
+      where: { token, businessProfileId: businessId, acceptedAt: null },
+    })
+
+    if (!invite) {
+      const err: AppError = new Error('Invite not found or already used')
+      err.statusCode = 404
+      return next(err)
+    }
+
+    if (invite.expiresAt < new Date()) {
+      const err: AppError = new Error('Invite has expired. Ask the owner to send a new invite.')
+      err.statusCode = 410
+      return next(err)
+    }
+
+    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS)
+
+    const user = await prisma.user.create({
+      data: {
+        businessProfileId: businessId,
+        email: invite.email,
+        username,
+        passwordHash,
+        role: invite.role,
+      },
+    })
+
+    // Mark invite as accepted
+    await prisma.userInvite.update({
+      where: { id: invite.id },
+      data: { acceptedAt: new Date() },
+    })
+
+    // Audit log
+    await prisma.activityLog.create({
+      data: {
+        businessProfileId: businessId,
+        userId: user.id,
+        action: 'INVITE_ACCEPTED',
+        entityType: 'USER',
+        entityId: user.id,
+        details: { username, role: user.role },
+      },
+    })
+
+    res.status(201).json({
+      data: { id: user.id, username: user.username, role: user.role },
+    })
+  } catch (err) {
+    next(err)
+  }
+}
+
+/**
+ * DELETE /businesses/:businessId/users/invites/:inviteId
+ * Owner-only. Revoke a pending invite.
+ */
+export async function revokeInvite(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { businessId, inviteId } = req.params as { businessId: string; inviteId: string }
+
+    const invite = await prisma.userInvite.findFirst({
+      where: { id: inviteId, businessProfileId: businessId },
+    })
+
+    if (!invite) {
+      const err: AppError = new Error('Invite not found')
+      err.statusCode = 404
+      return next(err)
+    }
+
+    await prisma.userInvite.delete({ where: { id: inviteId } })
+
+    await prisma.activityLog.create({
+      data: {
+        businessProfileId: businessId,
+        userId: req.auth!.userId,
+        action: 'INVITE_REVOKED',
+        entityType: 'USER_INVITE',
+        entityId: inviteId,
+        details: { email: invite.email },
+      },
+    })
+
+    res.json({ data: { message: 'Invite revoked' } })
+  } catch (err) {
+    next(err)
+  }
+}
+
+/**
+ * GET /businesses/:businessId/users/invites
+ * Owner-only. List pending invites.
+ */
+export async function listInvites(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { businessId } = req.params as { businessId: string }
+
+    const invites = await prisma.userInvite.findMany({
+      where: { businessProfileId: businessId, acceptedAt: null },
+      select: { id: true, email: true, role: true, expiresAt: true, createdAt: true },
+      orderBy: { createdAt: 'desc' },
+    })
+
+    res.json({ data: invites })
+  } catch (err) {
+    next(err)
   }
 }

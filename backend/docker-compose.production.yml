@@ -1,0 +1,144 @@
+version: '3.9'
+
+# =============================================================================
+# docker-compose.production.yml
+#
+# Production-grade stack with PgBouncer connection pooling.
+# Use this on your VPS / EC2 / Compute Engine instance.
+#
+# Prerequisites:
+#   1. Copy .env.production.example → /etc/vn-accounting/.env.production
+#      and fill in all required values.
+#   2. docker compose --env-file /etc/vn-accounting/.env.production \
+#        -f docker-compose.production.yml up -d
+#
+# Services:
+#   db        — PostgreSQL 15 (data volume persisted)
+#   pgbouncer — Connection pooler (transaction mode, pool size 20)
+#   api       — Application container (connects via pgbouncer)
+# =============================================================================
+
+services:
+
+  # ── PostgreSQL ─────────────────────────────────────────────────────────────
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${DB_USER} -d ${DB_NAME}']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # Do NOT expose 5432 to the host — only pgbouncer and api may connect
+    networks:
+      - backend
+
+  # ── PgBouncer (connection pooler) ─────────────────────────────────────────
+  pgbouncer:
+    image: edoburu/pgbouncer:1.22.1
+    restart: unless-stopped
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: ${DB_NAME}
+      # Transaction pooling — safe for Prisma; do NOT use session pooling
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 100
+      DEFAULT_POOL_SIZE: 20
+      MIN_POOL_SIZE: 5
+      RESERVE_POOL_SIZE: 5
+      RESERVE_POOL_TIMEOUT: 3
+      # Refuse connections after idle for 600 s to reclaim resources
+      SERVER_IDLE_TIMEOUT: 600
+      CLIENT_IDLE_TIMEOUT: 300
+      LOG_CONNECTIONS: 0
+      LOG_DISCONNECTIONS: 0
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -p 5432 -U ${DB_USER}']
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    networks:
+      - backend
+
+  # ── API (application) ──────────────────────────────────────────────────────
+  api:
+    image: ${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - '3000:3000'
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      # Connect through PgBouncer, not directly to Postgres
+      # Note: pgbouncer uses transaction mode — disable prepared statements
+      DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@pgbouncer:5432/${DB_NAME}?schema=public&connection_limit=1&pool_timeout=20&pgbouncer=true
+      CORS_ORIGIN: ${CORS_ORIGIN}
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-15m}
+      GOOGLE_VISION_API_KEY: ${GOOGLE_VISION_API_KEY:-}
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'curl', '-f', 'http://localhost:3000/api/health']
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    networks:
+      - backend
+
+  # ── Scheduled DB backup ────────────────────────────────────────────────────
+  # Runs pg_dump daily at 02:00 UTC; uploads to S3 with SSE-AES256.
+  # Requires: BACKUP_S3_BUCKET, BACKUP_DIR, BACKUP_RETAIN_DAYS in .env.production
+  # AWS credentials for S3 upload can be passed via AWS_* env vars or instance role.
+  backup:
+    image: postgres:15-alpine
+    restart: 'no'
+    environment:
+      DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/${DB_NAME}?schema=public
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_DIR: /var/backups/vn-accounting
+      BACKUP_RETAIN_DAYS: ${BACKUP_RETAIN_DAYS:-14}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-ap-southeast-1}
+    volumes:
+      - backup_data:/var/backups/vn-accounting
+      - ./scripts/db-backup.sh:/scripts/db-backup.sh:ro
+    entrypoint: ['/bin/sh', '-c']
+    command:
+      - |
+        apk add --no-cache aws-cli curl bash
+        chmod +x /scripts/db-backup.sh
+        /scripts/db-backup.sh
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - backend
+    # Run via: docker compose -f docker-compose.production.yml run --rm backup
+    profiles:
+      - backup
+
+volumes:
+  postgres_data:
+    driver: local
+  backup_data:
+    driver: local
+
+networks:
+  backend:
+    driver: bridge

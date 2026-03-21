@@ -14,6 +14,7 @@
 import { Request, Response, NextFunction } from 'express'
 import {
   createAndSubmitInvoice,
+  createInvoiceFromTransaction,
   lookupInvoiceStatus,
   cancelInvoice,
   getInvoice,
@@ -191,6 +192,54 @@ export async function cancelInvoiceHandler(
     }
     const invoice = await cancelInvoice(req.params.id, reason)
     res.json(invoice)
+  } catch (err) {
+    next(err)
+  }
+}
+
+/**
+ * POST /invoices/from-transaction/:transactionId
+ *
+ * Create and submit an e-invoice mapped from an existing REVENUE transaction.
+ * The seller info is sourced from the business profile; buyer from the linked
+ * customer (if any). Line items are derived from the transaction.
+ *
+ * Body:
+ *   provider          — EInvoiceProvider enum value
+ *   providerConfig?   — { baseUrl, username, password } (if not pre-registered)
+ *   invoiceSeries?    — override default "1C25TBN"
+ *   invoiceTemplate?  — override default "01GTKT0/001"
+ */
+export async function createInvoiceFromTransactionHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const businessProfileId = getBusinessId(req)
+    const { transactionId } = req.params
+    const { provider, providerConfig, invoiceSeries, invoiceTemplate } = req.body as {
+      provider: EInvoiceProvider
+      providerConfig?: { baseUrl: string; username: string; password: string }
+      invoiceSeries?: string
+      invoiceTemplate?: string
+    }
+
+    if (!provider || !['VNPT', 'VIETTEL_S', 'MISA_AMIS'].includes(provider)) {
+      res.status(400).json({ error: 'provider must be one of VNPT, VIETTEL_S, MISA_AMIS' })
+      return
+    }
+
+    ensureProvider(businessProfileId, provider, providerConfig)
+
+    const invoice = await createInvoiceFromTransaction({
+      transactionId,
+      provider,
+      invoiceSeries,
+      invoiceTemplate,
+    })
+
+    res.status(201).json(invoice)
   } catch (err) {
     next(err)
   }

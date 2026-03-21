@@ -6,6 +6,7 @@
  * - Invoice lifecycle (create, submit, cancel, lookup)
  * - Persistence via Prisma (EInvoice + EInvoiceAuditLog)
  * - Audit trail for all GDT API calls
+ * - Transaction-to-invoice mapping (createInvoiceFromTransaction)
  */
 
 import { PrismaClient, EInvoiceProvider, EInvoiceStatus } from '@prisma/client'
@@ -331,4 +332,93 @@ export async function listInvoices(params: {
   ])
 
   return { invoices, total, page, pageSize }
+}
+
+// ---------------------------------------------------------------------------
+// Transaction → E-Invoice mapping
+// ---------------------------------------------------------------------------
+
+export interface CreateInvoiceFromTransactionInput {
+  transactionId: string
+  provider: EInvoiceProvider
+  /** Invoice series/template override (defaults to "1C25TBN" / "01GTKT0/001") */
+  invoiceSeries?: string
+  invoiceTemplate?: string
+}
+
+/**
+ * Build and submit an e-invoice directly from a Transaction record.
+ *
+ * Mapping rules:
+ *  - seller   ← BusinessProfile (taxCode, businessName, address)
+ *  - buyer    ← Transaction.customer (if linked) or anonymous
+ *  - lineItem ← Transaction (amount, vatRate, description)
+ *  - date     ← Transaction.date
+ *
+ * Only REVENUE transactions can generate VAT invoices.
+ */
+export async function createInvoiceFromTransaction(input: CreateInvoiceFromTransactionInput) {
+  const { transactionId, provider: providerType, invoiceSeries, invoiceTemplate } = input
+
+  const transaction = await prisma.transaction.findUniqueOrThrow({
+    where: { id: transactionId },
+    include: {
+      businessProfile: true,
+      customer: true,
+    },
+  })
+
+  if (transaction.type !== 'REVENUE') {
+    throw new Error(
+      `Only REVENUE transactions can generate e-invoices. Transaction ${transactionId} is ${transaction.type}.`
+    )
+  }
+
+  const { businessProfile, customer } = transaction
+
+  const payload: CreateInvoicePayload = {
+    invoiceTemplate: invoiceTemplate ?? '01GTKT0/001',
+    invoiceSeries: invoiceSeries ?? '1C25TBN',
+    invoiceDate: transaction.date,
+    seller: {
+      taxCode: businessProfile.taxCode,
+      name: businessProfile.businessName,
+      address: businessProfile.address,
+      phone: businessProfile.phone,
+      email: businessProfile.email ?? undefined,
+    },
+    buyer: customer
+      ? {
+          taxCode: customer.taxCode ?? undefined,
+          name: customer.name,
+          address: customer.address ?? undefined,
+          email: customer.email ?? undefined,
+          buyerType: customer.taxCode ? 'BUSINESS' : 'INDIVIDUAL',
+        }
+      : {},
+    lineItems: [
+      {
+        lineNumber: 1,
+        description: transaction.description,
+        unit: 'Lần',
+        quantity: 1,
+        unitPrice: Number(transaction.amount),
+        lineTotal: Number(transaction.amount),
+        vatRate: Number(transaction.vatRate),
+        vatAmount: Number(transaction.vatAmount),
+      },
+    ],
+    subtotal: Number(transaction.amount),
+    vatAmount: Number(transaction.vatAmount),
+    totalAmount: Number(transaction.totalAmount),
+    paymentMethod: transaction.paymentMethod === 'CASH' ? 'TM' : 'CK',
+    notes: transaction.reference ?? undefined,
+  }
+
+  return createAndSubmitInvoice({
+    businessProfileId: transaction.businessProfileId,
+    taxPeriodId: transaction.taxPeriodId ?? undefined,
+    provider: providerType,
+    payload,
+  })
 }

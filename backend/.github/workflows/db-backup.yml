@@ -1,0 +1,100 @@
+name: Automated DB Backup
+
+# Daily backup at 02:00 UTC (09:00 ICT — before business hours)
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Reason for manual backup'
+        required: false
+        default: 'manual trigger'
+
+jobs:
+  backup:
+    name: PostgreSQL Backup & Upload
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pg_dump
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-client-15
+
+      - name: Run backup
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+          BACKUP_RETAIN_DAYS: '14'
+          BACKUP_DIR: /tmp/db-backups
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_BACKUP_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_BACKUP_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_BACKUP_REGION }}
+        run: |
+          chmod +x scripts/db-backup.sh
+          ./scripts/db-backup.sh
+
+      - name: Verify backup exists in S3
+        if: ${{ vars.BACKUP_S3_BUCKET != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_BACKUP_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_BACKUP_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_BACKUP_REGION }}
+        run: |
+          BUCKET="${{ secrets.BACKUP_S3_BUCKET }}"
+          TODAY=$(date +%Y%m%d)
+          echo "Listing backups from today (${TODAY})..."
+          aws s3 ls "${BUCKET}/" | grep "backup_${TODAY}" | tail -5
+          echo "Backup verification complete."
+
+  # Weekly restore smoke-test (Sundays)
+  restore-test:
+    name: Restore Smoke Test
+    runs-on: ubuntu-latest
+    environment: production
+    if: github.event_name == 'schedule'
+    needs: backup
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-client-15 postgresql-15
+
+      - name: Download latest backup from S3
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_BACKUP_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_BACKUP_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_BACKUP_REGION }}
+        run: |
+          # Only run full restore test on Sundays
+          DAY=$(date +%u)  # 7 = Sunday
+          if [[ "$DAY" != "7" ]]; then
+            echo "Not Sunday — skipping restore smoke test."
+            exit 0
+          fi
+
+          BUCKET="${{ secrets.BACKUP_S3_BUCKET }}"
+          LATEST=$(aws s3 ls "${BUCKET}/" --recursive | sort | tail -1 | awk '{print $4}')
+          echo "Downloading: ${LATEST}"
+          aws s3 cp "s3://${LATEST}" /tmp/restore-test.sql.gz
+
+          # Restore into an isolated test DB
+          sudo service postgresql start
+          sudo -u postgres createdb restore_smoke_test
+          gunzip -c /tmp/restore-test.sql.gz | sudo -u postgres psql restore_smoke_test --quiet
+
+          # Basic sanity: check that key tables exist
+          sudo -u postgres psql restore_smoke_test -c "\dt" | grep -E "business_profiles|transactions|inventory_items"
+          echo "Restore smoke test PASSED."
+
+          # Cleanup
+          sudo -u postgres dropdb restore_smoke_test

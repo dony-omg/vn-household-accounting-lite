@@ -89,6 +89,7 @@ model BusinessProfile {
   vatInvoices       VatInvoice[]
   eInvoices         EInvoice[]
   users             User[]
+  userInvites       UserInvite[]
   activityLogs      ActivityLog[]
   customers         Customer[]
   suppliers         Supplier[]
@@ -353,8 +354,9 @@ enum VatInvoiceType {
 }
 
 enum UserRole {
-  OWNER // Chủ hộ — full access
-  STAFF // Nhân viên — transaction entry only
+  OWNER      // Chủ hộ — full access (all routes)
+  ACCOUNTANT // Kế toán — read/write transactions + reports; cannot manage users
+  STAFF      // Nhân viên — transaction entry only; no reports or exports
 }
 
 model VatInvoice {
@@ -388,13 +390,14 @@ model VatInvoice {
 
 // ---------------------------------------------------------------------------
 // Users (Tài khoản người dùng)
-// Business owner (OWNER) and staff (STAFF) accounts.
-// Max 10 staff per business per Lite tier.
+// Business owner (OWNER) and staff accounts.
+// Max 10 non-owner accounts per business (Lite tier).
 // ---------------------------------------------------------------------------
 
 model User {
   id                String    @id @default(cuid())
   businessProfileId String
+  email             String?   // Used for invite flow; unique within a business
   username          String    // Unique within a business
   passwordHash      String
   role              UserRole  @default(STAFF)
@@ -403,12 +406,37 @@ model User {
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
-  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  businessProfile BusinessProfile  @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   activityLogs    ActivityLog[]
+  sentInvites     UserInvite[]     @relation("InvitedBy")
 
   @@unique([businessProfileId, username])
+  @@unique([businessProfileId, email])
   @@index([businessProfileId])
   @@map("users")
+}
+
+// ---------------------------------------------------------------------------
+// UserInvite — Email invite flow for adding staff
+// ---------------------------------------------------------------------------
+
+model UserInvite {
+  id                String    @id @default(cuid())
+  businessProfileId String
+  email             String    // Invitee email
+  role              UserRole  @default(STAFF)
+  token             String    @unique  // Secure random token sent in invite link
+  expiresAt         DateTime
+  acceptedAt        DateTime? // Set when invite is accepted
+  invitedByUserId   String    // FK → User (the OWNER who sent the invite)
+  createdAt         DateTime  @default(now())
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  invitedBy       User            @relation("InvitedBy", fields: [invitedByUserId], references: [id])
+
+  @@index([businessProfileId])
+  @@index([token])
+  @@map("user_invites")
 }
 
 // ---------------------------------------------------------------------------

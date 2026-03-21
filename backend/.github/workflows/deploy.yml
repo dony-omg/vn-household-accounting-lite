@@ -1,0 +1,165 @@
+name: Deploy Backend
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'src/**'
+      - 'prisma/**'
+      - 'Dockerfile'
+      - 'package*.json'
+
+env:
+  IMAGE_NAME: vn-household-accounting-backend
+
+jobs:
+  # ── Build & push Docker image ─────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push Docker Image
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Authenticate to registry — set REGISTRY, REGISTRY_USERNAME, REGISTRY_TOKEN
+      # in repo secrets. Works with Docker Hub, GHCR, ECR (with OIDC), or GCR.
+      - name: Log in to container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ secrets.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ── Run DB migrations before deploying new code ───────────────────────────
+  migrate:
+    name: Run Database Migrations
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: production
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies (prod + dev for prisma CLI)
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Run migrations (deploy — no interactive prompts)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          echo "Applying Prisma migrations to production DB..."
+          npx prisma migrate deploy
+          echo "Migrations applied successfully."
+
+      - name: Verify migration status
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: npx prisma migrate status
+
+  # ── Deploy to production server ───────────────────────────────────────────
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [build-and-push, migrate]
+    environment: production
+
+    steps:
+      # Option A: SSH deploy (VPS / EC2 / Compute Engine)
+      # Requires: SSH_HOST, SSH_USER, SSH_KEY secrets
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          script: |
+            set -e
+            IMAGE="${{ secrets.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.build-and-push.outputs.image_tag }}"
+
+            # Pull latest image
+            docker pull "$IMAGE"
+
+            # Stop + remove old container (ignore if not running)
+            docker stop vn-accounting-api || true
+            docker rm vn-accounting-api || true
+
+            # Start new container — env vars injected from server-side .env
+            # Note: migrations already applied in the 'migrate' job above.
+            # The CMD in Dockerfile still runs `prisma migrate deploy` as a
+            # safety net; it is idempotent and completes instantly when there
+            # are no pending migrations.
+            docker run -d \
+              --name vn-accounting-api \
+              --restart unless-stopped \
+              -p 3000:3000 \
+              --env-file /etc/vn-accounting/.env.production \
+              "$IMAGE"
+
+            # Wait for healthy status
+            sleep 15
+            docker ps --filter name=vn-accounting-api --filter status=running | grep vn-accounting-api
+
+      # Option B: Google Cloud Run
+      # Uncomment and replace Option A if deploying to Cloud Run
+      # - name: Deploy to Cloud Run
+      #   uses: google-github-actions/deploy-cloudrun@v2
+      #   with:
+      #     service: vn-household-accounting-backend
+      #     region: asia-southeast1
+      #     image: ${{ secrets.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.build-and-push.outputs.image_tag }}
+      #     env_vars: |
+      #       NODE_ENV=production
+      #       CORS_ORIGIN=${{ secrets.CORS_ORIGIN }}
+      #     secrets: |
+      #       DATABASE_URL=DATABASE_URL:latest
+      #       JWT_SECRET=JWT_SECRET:latest
+
+  # ── Smoke test ────────────────────────────────────────────────────────────
+  smoke-test:
+    name: Health Check
+    runs-on: ubuntu-latest
+    needs: deploy
+
+    steps:
+      - name: Wait for service to stabilise
+        run: sleep 30
+
+      - name: Health check
+        run: |
+          curl --fail --retry 3 --retry-delay 10 \
+            "https://${{ secrets.PRODUCTION_HOST }}/api/health"
